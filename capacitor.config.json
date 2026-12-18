@@ -1,6 +1,6 @@
 {
-  "appId": "com.pnljournal.app",
-  "appName": "PnL Journal",
+  "appId": "com.gitnath.pnljournalpro",
+  "appName": "PnL Journal Pro",
   "webDir": "www",
   "android": {
     "allowMixedContent": false

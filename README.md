@@ -1,6 +1,8 @@
-# PnL Journal
+# PnL Journal Pro
 
 Offline Android trading journal built with Capacitor. The release app bundles its HTML, styles, scripts, and native plugins locally; it has no network permission or remote assets.
+
+The Pro app installs separately from Classic with the package ID `com.gitnath.pnljournalpro` and launcher name **PnL Journal Pro**.
 
 ## Install the debug APK on an Android phone
 

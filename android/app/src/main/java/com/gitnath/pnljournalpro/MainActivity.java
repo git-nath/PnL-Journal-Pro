@@ -1,4 +1,4 @@
-package com.pnljournal.app;
+package com.gitnath.pnljournalpro;
 
 import com.getcapacitor.BridgeActivity;
 
