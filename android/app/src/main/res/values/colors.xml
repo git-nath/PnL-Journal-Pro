@@ -1,0 +1,6 @@
+<resources>
+    <color name="colorPrimary">#0A84FF</color>
+    <color name="colorPrimaryDark">#000000</color>
+    <color name="colorAccent">#0A84FF</color>
+    <color name="splash_background">#F2F2F7</color>
+</resources>
