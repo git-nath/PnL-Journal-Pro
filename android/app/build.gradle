@@ -37,6 +37,30 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
+// The native Firebase Auth plugin initializes FirebaseApp while Capacitor loads it.
+// Keep unconfigured offline builds launchable, and register the plugin as soon as
+// the user adds this Pro app's google-services.json.
+tasks.register('configureFirebaseAuthenticationPlugin') {
+    doLast {
+        def pluginListFile = file('src/main/assets/capacitor.plugins.json')
+        if (!pluginListFile.exists()) return
+
+        def plugins = new groovy.json.JsonSlurper().parse(pluginListFile)
+        def packageName = '@capacitor-firebase/authentication'
+        def firebasePlugin = [
+            pkg: packageName,
+            classpath: 'io.capawesome.capacitorjs.plugins.firebase.authentication.FirebaseAuthenticationPlugin'
+        ]
+        if (file('google-services.json').exists()) {
+            if (!plugins.any { it.pkg == packageName }) plugins.add(firebasePlugin)
+        } else {
+            plugins.removeAll { it.pkg == packageName }
+        }
+        pluginListFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(plugins))
+    }
+}
+tasks.named('preBuild').configure { dependsOn('configureFirebaseAuthenticationPlugin') }
+
 try {
     def servicesJSON = file('google-services.json')
     if (servicesJSON.text) {

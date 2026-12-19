@@ -1,8 +1,10 @@
 # PnL Pro
 
-Offline Android trading journal built with Capacitor. The release app bundles its HTML, styles, scripts, and native plugins locally; it has no network permission or remote assets.
+Offline-first Android and browser trading journal built with Capacitor. The interface and Firebase SDK are bundled locally; online sync is optional and local journal data remains available offline.
 
 The Pro app installs separately from Classic with the package ID `com.gitnath.pnljournalpro` and launcher name **PnL Pro**.
+
+Google sign-in, Firestore sync, and Firebase Hosting setup are documented in [`FIREBASE_SETUP.md`](./FIREBASE_SETUP.md). Keep all Firebase work in this Pro repository.
 
 ## Install the debug APK on an Android phone
 

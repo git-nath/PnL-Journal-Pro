@@ -3,5 +3,6 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+android/app/google-services.json
 www/app.bundle.js
 /www-index.tmp

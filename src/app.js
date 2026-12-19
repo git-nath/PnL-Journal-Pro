@@ -4,13 +4,25 @@ import { App } from '@capacitor/app';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { Share } from '@capacitor/share';
+import {
+  commitSyncOperation,
+  deleteAllUserCloudData,
+  fetchUserChanges,
+  hasFirebaseConfig,
+  initializeFirebase,
+  observeAuth,
+  signInWithGoogle,
+  signOutEverywhere,
+  watchUserChanges,
+} from './firebaseService.js';
 
 const native=Capacitor.isNativePlatform();
 /* ================= PERSISTENCE (IndexedDB with one-time localStorage migration) ================= */
 const BASE_TAGS=['FOMO','Revenge trade','No stop loss','Oversized lot','Against trend','Early entry','Late entry','Moved SL','News spike','Overtrading','Broke my rules','Good setup, just lost'];
 const Store=(()=>{const KEY='pnl_journal_v1',DB_NAME='pnl-journal',DB_STORE='journal',LEGACY='pnl_journal_v1';let mem=null,dbPromise=null,queue=Promise.resolve();
-  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto'}});
-  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.settings=Object.assign(b.settings,d.settings||{});if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;return d};
+  const syncBlank=()=>({mode:'welcome',ownerUid:null,ownerName:null,ownerEmail:null,ownerPhoto:null,lastSyncAt:0,lastSyncedAt:null,migrationComplete:false,paused:false,versions:{trades:{},tombstones:{},notes:{},dayNotes:{},tags:0,settings:0},outbox:[]});
+  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto'},sync:syncBlank()});
+  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];return d};
   const open=()=>dbPromise||(dbPromise=new Promise((resolve,reject)=>{if(!('indexedDB'in window)){reject(Error('IndexedDB unavailable'));return}const req=indexedDB.open(DB_NAME,1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(DB_STORE))req.result.createObjectStore(DB_STORE)};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||Error('Could not open journal storage'))}));
   const put=async d=>{const db=await open();await new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(d,'state');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Storage write aborted'))})};
   return{normalize,async load(){try{const db=await open();const stored=await new Promise((resolve,reject)=>{const req=db.transaction(DB_STORE,'readonly').objectStore(DB_STORE).get('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)});if(stored){mem=normalize(stored);return mem}
@@ -18,12 +30,42 @@ const Store=(()=>{const KEY='pnl_journal_v1',DB_NAME='pnl-journal',DB_STORE='jou
     }catch(e){let legacy=null;try{const s=localStorage.getItem(LEGACY);if(s)legacy=JSON.parse(s)}catch(x){}mem=normalize(legacy||mem||blank());return mem}},
     save(d){mem=normalize(d);const snapshot=JSON.parse(JSON.stringify(mem));queue=queue.then(()=>put(snapshot)).catch(()=>{try{localStorage.setItem(KEY,JSON.stringify(snapshot))}catch(e){}});return queue}}
 })();
-let DB;const save=()=>DB&&Store.save(DB);
+let DB,lastDataSnapshot=null,applyingRemote=false,activeUser=null,cloudServices=null,cloudUnsubscribe=null,authUnsubscribe=null;
+let syncStatus='setup',syncBusy=false,handledUid=null,handlingUid=null,flushTimer=null,flushPromise=null,syncErrorShown=false,deleteCloudInProgress=false;
+const dataSnapshot=d=>{const x={...d};delete x.sync;return JSON.parse(JSON.stringify(x))};
+const sameData=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function queueCloudOperation(op){if(!DB.sync.outbox)DB.sync.outbox=[];op.opId=`${Date.now()}-${Math.random().toString(36).slice(2)}`;const i=DB.sync.outbox.findIndex(x=>x.key===op.key);if(i>=0)DB.sync.outbox[i]=op;else DB.sync.outbox.push(op)}
+function nextVersion(type,id){const v=DB.sync.versions[type];let old=typeof v==='object'?(Number(v[id])||0):(Number(v)||0);if(type==='trades')old=Math.max(old,Number(DB.trades[id]?.updatedAt)||0);if(type==='tombstones')old=Math.max(old,Number(DB.tombstones[id])||0);if(type==='notes')old=Math.max(old,Number(DB.notes[id]?.updatedAt)||0);return Math.max(Date.now(),old+1)}
+function localOperationEnabled(){return !!(DB.sync.ownerUid&&DB.sync.migrationComplete&&!DB.sync.paused)}
+function recordLocalChanges(){
+  if(!DB)return;
+  const previous=lastDataSnapshot||{},current=dataSnapshot(DB),queue=localOperationEnabled();
+  if(!applyingRemote){
+    const tradeIds=new Set([...Object.keys(previous.trades||{}),...Object.keys(current.trades||{})]);
+    for(const id of tradeIds){const before=previous.trades?.[id],after=current.trades?.[id];
+      if(before&&!after){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}
+      else if(after&&(!before||!sameData(before,after))){const restored=!!(previous.deleted?.[id]||previous.tombstones?.[id])&&!DB.deleted[id]&&!DB.tombstones[id],stamp=nextVersion('trades',id);after.updatedAt=stamp;DB.trades[id].updatedAt=stamp;DB.sync.versions.trades[id]=stamp;
+        if(restored){delete DB.sync.versions.tombstones[id];if(queue)queueCloudOperation({key:`trade:${id}`,kind:'restoreTrade',id,data:{...DB.trades[id],deleted:false,restoredFromTombstone:true}})}else if(queue)queueCloudOperation({key:`trade:${id}`,kind:'trade',id,data:{...DB.trades[id],deleted:false}})}
+    }
+    const tombstoneIds=new Set([...Object.keys(previous.tombstones||{}),...Object.keys(current.tombstones||{})]);
+    for(const id of tombstoneIds){const before=previous.tombstones?.[id],after=current.tombstones?.[id];if(after!==undefined&&after!==before&&!previous.trades?.[id]&&!current.trades?.[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
+    for(const id of Object.keys(current.deleted||{})){if(!DB.tombstones[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
+    const noteIds=new Set([...Object.keys(previous.notes||{}),...Object.keys(current.notes||{})]);
+    for(const id of noteIds){const before=previous.notes?.[id],after=current.notes?.[id];if(after&&(!before||!sameData(before,after))){const stamp=nextVersion('notes',id);DB.notes[id].updatedAt=stamp;DB.sync.versions.notes[id]=stamp;if(queue)queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(DB.notes[id].tags||[])],text:DB.notes[id].text||'',updatedAt:stamp}})}else if(before&&!after&&queue){queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id})}}
+    const dayKeys=new Set([...Object.keys(previous.dayNotes||{}),...Object.keys(current.dayNotes||{})]);
+    for(const id of dayKeys){const before=previous.dayNotes?.[id],after=current.dayNotes?.[id];if(after!==undefined&&after!==before){const stamp=nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(after||''),updatedAt:stamp}})}else if(before!==undefined&&after===undefined&&queue){queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id})}}
+    if(!sameData(previous.tags||[],current.tags||[])){const stamp=nextVersion('tags');DB.sync.versions.tags=stamp;if(queue)queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
+    if(!sameData(previous.settings||{},current.settings||{})){const stamp=nextVersion('settings');DB.sync.versions.settings=stamp;if(queue)queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,updatedAt:stamp}})}
+  }
+  lastDataSnapshot=dataSnapshot(DB);
+}
+const save=()=>{if(!DB)return;recordLocalChanges();const p=Store.save(DB);p.then(()=>{updateSyncStatus();void flushOutbox()});return p};
+function persistRemote(){if(!DB)return Promise.resolve();lastDataSnapshot=dataSnapshot(DB);const p=Store.save(DB);p.then(()=>{updateSyncStatus();render()});return p}
 
 /* ================= HELPERS ================= */
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const I={cal:'<rect x="3" y="5" width="18" height="16" rx="3.5"/><path d="M3 10h18M8 3v4M16 3v4"/>',list:'<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>',chart:'<path d="M5 20v-8M12 20V5M19 20v-11"/>',sliders:'<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',plus:'<path d="M12 5v14M5 12h14"/>',imp:'<path d="M12 15V4M8 8l4-4 4 4M5 14v4a2 2 0 002 2h10a2 2 0 002-2v-4"/>',cl:'<path d="M15 5l-7 7 7 7"/>',cr:'<path d="M9 5l7 7-7 7"/>',trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',pen:'<path d="M4 20l4-1L19 8l-3-3L5 16l-1 4zM14 7l3 3"/>',x:'<path d="M6 6l12 12M18 6L6 18"/>',note:'<path d="M6 3h9l4 4v14H6zM9 12h7M9 16h5"/>',filter:'<path d="M4 6h16M7 12h10M10 18h4"/>',check:'<path d="M5 12l5 5 9-10"/>',buy:'<path d="M7 17L17 7M9 7h8v8"/>',sell:'<path d="M7 7l10 10M17 9v8H9"/>',bolt:'<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',warn:'<path d="M12 4l9 16H3zM12 10v4M12 17v.5"/>'};
+const I={cal:'<rect x="3" y="5" width="18" height="16" rx="3.5"/><path d="M3 10h18M8 3v4M16 3v4"/>',list:'<path d="M9 6h12M9 12h12M9 18h12"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>',chart:'<path d="M5 20v-8M12 20V5M19 20v-11"/>',sliders:'<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',plus:'<path d="M12 5v14M5 12h14"/>',imp:'<path d="M12 15V4M8 8l4-4 4 4M5 14v4a2 2 0 002 2h10a2 2 0 002-2v-4"/>',cl:'<path d="M15 5l-7 7 7 7"/>',cr:'<path d="M9 5l7 7-7 7"/>',trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',pen:'<path d="M4 20l4-1L19 8l-3-3L5 16l-1 4zM14 7l3 3"/>',x:'<path d="M6 6l12 12M18 6L6 18"/>',note:'<path d="M6 3h9l4 4v14H6zM9 12h7M9 16h5"/>',filter:'<path d="M4 6h16M7 12h10M10 18h4"/>',check:'<path d="M5 12l5 5 9-10"/>',buy:'<path d="M7 17L17 7M9 7h8v8"/>',sell:'<path d="M7 7l10 10M17 9v8H9"/>',bolt:'<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',warn:'<path d="M12 4l9 16H3zM12 10v4M12 17v.5"/>',cloud:'<path d="M7 18h10a4 4 0 000-8 5 5 0 00-9-1 4.5 4.5 0 00-1 9z"/>',cloudcheck:'<path d="M7 18h9a4 4 0 000-8 5 5 0 00-9-1 4.5 4.5 0 000 9zM10 14l2 2 4-4"/>',cloudarrows:'<path d="M7 18h9a4 4 0 000-8 5 5 0 00-9-1 4.5 4.5 0 000 9zM10 11l-2 2 2 2M14 15l2-2-2-2"/>',cloudslash:'<path d="M7 18h10a4 4 0 00.5-8 5 5 0 00-8.9-1M3 3l18 18"/>'};
 const ic=(n,s=22)=>`<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[n]}</svg>`;
 const cur=()=>DB.settings.currency||'$';
 const money=n=>(n<0?'-':n>0?'+':'')+cur()+Math.abs(n).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -55,6 +97,139 @@ function ask(o){return new Promise(res=>{const a=$('#al');
   a.classList.add('show');const fin=v=>{a.classList.remove('show');a.onclick=null;res(v)};
   a.onclick=e=>{const b=e.target.closest('[data-a]');if(b)fin(b.dataset.a==='1'?(o.input?$('#alIn').value.trim():true):(o.input?null:false));else if(e.target===a)fin(o.input?null:false)};
   if(o.input)setTimeout(()=>$('#alIn')&&$('#alIn').focus(),60)})}
+function askChoice(o){return new Promise(res=>{const a=$('#al');a.innerHTML=`<div class="alert"><h4>${esc(o.title)}</h4>${o.msg?`<p>${esc(o.msg)}</p>`:''}<div class="alb">${o.choices.map(c=>`<button data-choice="${esc(c.value)}" class="${c.class||''}">${esc(c.label)}</button>`).join('')}</div></div>`;a.classList.add('show');const fin=v=>{a.classList.remove('show');a.onclick=null;res(v)};a.onclick=e=>{const b=e.target.closest('[data-choice]');if(b)fin(b.dataset.choice);else if(e.target===a)fin(null)}})}
+
+/* ================= FIREBASE AUTH + FIRESTORE SYNC ================= */
+const syncVersions=()=>DB.sync.versions;
+const localTimestamp=(kind,id)=>{const v=syncVersions()[kind];if(typeof v==='object')return Number(v[id])||Number(kind==='trades'?DB.trades[id]?.updatedAt:kind==='notes'?DB.notes[id]?.updatedAt:0)||0;return Number(v)||0};
+const pendingTradeOperation=id=>DB.sync.outbox.find(op=>op.key===`trade:${id}`);
+const pendingOperationStamp=op=>Number(op?.kind==='deleteTrade'?op.deletedAt:op?.data?.updatedAt)||0;
+function clearSupersededOperation(key,stamp){const i=DB.sync.outbox.findIndex(op=>op.key===key);if(i>=0&&pendingOperationStamp(DB.sync.outbox[i])<=stamp)DB.sync.outbox.splice(i,1)}
+function setSyncStatus(s){syncStatus=s;updateSyncStatus()}
+function updateSyncStatus(){
+  const pending=DB?.sync?.outbox?.length||0,btn=$('#btnSync');
+  let state=syncStatus;
+  if(!hasFirebaseConfig())state='setup';
+  else if(syncBusy||flushPromise)state='syncing';
+  else if(!navigator.onLine)state='offline';
+  else if(pending)state=activeUser?'pending':'offline';
+  else if(activeUser&&!DB.sync.migrationComplete)state='pending';
+  else if(activeUser)state='synced';
+  else state='local';
+  const icon=state==='synced'?'cloudcheck':state==='syncing'?'cloudarrows':'cloudslash';
+  const text=state==='setup'?'Firebase setup required':state==='synced'?'Synced':state==='syncing'?'Syncing':state==='pending'?`${pending||'Cloud'} pending`:state==='offline'?`${pending} pending · offline`:'Local only';
+  if(btn){btn.innerHTML=`${ic(icon,20)}${pending?`<span class="sync-count">${pending>99?'99+':pending}</span>`:''}`;btn.classList.toggle('synced',state==='synced');btn.title=text;btn.setAttribute('aria-label',text)}
+  const detail=$('#syncDetails');if(detail)detail.textContent=text+(pending?` · ${pending} pending`:'' );
+  const last=$('#lastSync');if(last)last.textContent=DB?.sync?.lastSyncedAt?new Date(DB.sync.lastSyncedAt).toLocaleString():'Never';
+}
+function showWelcome(){const w=$('#welcome');if(!w)return;w.hidden=false;w.innerHTML=`<div class="welcome-box"><div class="welcome-brand">PnL Pro</div><p class="welcome-copy">Your trading journal, synced everywhere</p><button class="btn fill" data-welcome-google>Continue with Google</button><button class="welcome-local" data-welcome-local>Use without account</button><p class="welcome-note">Your journal stays on this device when offline. You can sign in later from Settings to sync it.</p></div>`;$('#app').hidden=true;document.querySelector('.tabs').hidden=true}
+function showMain(){const w=$('#welcome');if(w)w.hidden=true;$('#app').hidden=false;document.querySelector('.tabs').hidden=false;render();updateSyncStatus()}
+function setStatusError(error){console.error('PnL sync error',error);setSyncStatus('pending');if(!syncErrorShown){toast("Couldn't sync, will retry");syncErrorShown=true}}
+function stopCloudListeners(){if(cloudUnsubscribe){cloudUnsubscribe();cloudUnsubscribe=null}}
+function applyRemoteChange(change){
+  if(!DB||!change)return false;const {kind,id,data,removed}=change;let changed=false;
+  if(kind==='tombstones'){
+    if(removed){const pending=pendingTradeOperation(id);if(pending?.kind!=='deleteTrade'){if(DB.tombstones[id]){delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];changed=true}}}
+    else{const stamp=Number(data?.deletedAt)||0,pending=pendingTradeOperation(id),localCsvImport=!!DB.trades[id]?.csvImported,localTomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),localTrade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),pendingRestoreWins=pending?.kind==='restoreTrade'&&pendingOperationStamp(pending)>stamp;if(stamp>localTomb&&(localCsvImport||stamp>=localTrade)&&!pendingRestoreWins){if(DB.trades[id])DB.deleted[id]=DB.trades[id];delete DB.trades[id];DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;const i=DB.sync.outbox.findIndex(op=>op.key===`trade:${id}`);if(i>=0)DB.sync.outbox.splice(i,1);changed=true}}
+  }else if(removed){return false}
+  else if(kind==='trades'){
+    const stamp=Number(data?.updatedAt)||0,pending=pendingTradeOperation(id),tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),trade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),csvBlockedByTombstone=!!data?.csvImported&&tomb>0&&!data?.restoredFromTombstone;if(stamp>tomb&&stamp>trade&&!csvBlockedByTombstone){DB.trades[id]={...data,ticket:id};delete DB.deleted[id];delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];DB.sync.versions.trades[id]=stamp;clearSupersededOperation(`trade:${id}`,stamp);changed=true}
+  }else if(kind==='notes'){
+    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('notes',id)){DB.notes[id]={tags:Array.isArray(data.tags)?data.tags:[],text:String(data.text||''),updatedAt:stamp};DB.sync.versions.notes[id]=stamp;clearSupersededOperation(`note:${id}`,stamp);changed=true}
+  }else if(kind==='dayNotes'){
+    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('dayNotes',id)){DB.dayNotes[id]=String(data.text||'');DB.sync.versions.dayNotes[id]=stamp;clearSupersededOperation(`dayNote:${id}`,stamp);changed=true}
+  }else if(kind==='tags'){
+    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('tags')){if(Array.isArray(data.list))DB.tags=[...data.list];DB.sync.versions.tags=stamp;clearSupersededOperation('meta:tags',stamp);changed=true}
+  }else if(kind==='settings'){
+    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('settings')){DB.settings={...DB.settings,offsetMin:Number(data.offsetMin)||0,currency:String(data.currency||'$'),theme:['auto','light','dark'].includes(data.theme)?data.theme:'auto'};DB.sync.versions.settings=stamp;clearSupersededOperation('meta:settings',stamp);changed=true}
+  }
+  if(changed){const stamp=Number(data?.updatedAt||data?.deletedAt)||0;DB.sync.lastSyncAt=Math.max(Number(DB.sync.lastSyncAt)||0,stamp)}
+  return changed
+}
+function applyRemoteSet(remote){
+  let changed=false;applyingRemote=true;
+  for(const d of remote.tombstones||[])changed=applyRemoteChange({kind:'tombstones',id:d.id,data:d})||changed;
+  for(const kind of ['trades','notes','dayNotes'])for(const d of remote[kind]||[])changed=applyRemoteChange({kind,id:d.id,data:d})||changed;
+  if(remote.tags)changed=applyRemoteChange({kind:'tags',id:'tags',data:remote.tags})||changed;
+  if(remote.settings)changed=applyRemoteChange({kind:'settings',id:'settings',data:remote.settings})||changed;
+  applyingRemote=false;return changed
+}
+function enqueueMigrationRecords(remote){
+  const remoteMap=Object.fromEntries(['trades','tombstones','notes','dayNotes'].map(k=>[k,new Map((remote[k]||[]).map(d=>[d.id,d]))]));
+  for(const [id,trade] of Object.entries(DB.trades)){const local=localTimestamp('trades',id),cloud=Number(remoteMap.trades.get(id)?.updatedAt)||0,tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id));
+    if(tomb>=local&&tomb>cloud){const stamp=tomb||nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}
+    else if(!remoteMap.trades.has(id)||local>cloud){const stamp=local||nextVersion('trades',id);trade.updatedAt=stamp;trade.csvImported=trade.csvImported??!trade.manual;DB.sync.versions.trades[id]=stamp;queueCloudOperation({key:`trade:${id}`,kind:'trade',id,data:{...trade,deleted:false}})}
+  }
+  for(const [id,trade] of Object.entries(DB.deleted)){const tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id)),cloudT=Number(remoteMap.tombstones.get(id)?.deletedAt)||0,cloudTrade=Number(remoteMap.trades.get(id)?.updatedAt)||0;if(tomb>cloudT&&tomb>=cloudTrade){const stamp=tomb||nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
+  for(const [id,note] of Object.entries(DB.notes)){const local=localTimestamp('notes',id),cloud=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(!remoteMap.notes.has(id)||local>cloud){const stamp=local||nextVersion('notes',id);note.updatedAt=stamp;DB.sync.versions.notes[id]=stamp;queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(note.tags||[])],text:note.text||'',updatedAt:stamp}})}}
+  for(const [id,text] of Object.entries(DB.dayNotes)){const local=localTimestamp('dayNotes',id),cloud=Number(remoteMap.dayNotes.get(id)?.updatedAt)||0;if(!remoteMap.dayNotes.has(id)||local>cloud){const stamp=local||nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(text||''),updatedAt:stamp}})}}
+  const localTags=localTimestamp('tags'),cloudTags=Number(remote.tags?.updatedAt)||0;if(!remote.tags||localTags>cloudTags){const stamp=localTags||nextVersion('tags');DB.sync.versions.tags=stamp;queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
+  const localSettings=localTimestamp('settings'),cloudSettings=Number(remote.settings?.updatedAt)||0;if(!remote.settings||localSettings>cloudSettings){const stamp=localSettings||nextVersion('settings');DB.sync.versions.settings=stamp;queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,updatedAt:stamp}})}
+}
+function remoteHighwater(remote){let max=Number(DB.sync.lastSyncAt)||0;for(const kind of ['trades','notes','dayNotes','tombstones'])for(const d of remote[kind]||[])max=Math.max(max,Number(d.updatedAt||d.deletedAt)||0);max=Math.max(max,Number(remote.tags?.updatedAt)||0,Number(remote.settings?.updatedAt)||0);return max}
+function startCloudListeners(){stopCloudListeners();if(!activeUser||!cloudServices||DB.sync.paused)return;cloudUnsubscribe=watchUserChanges(cloudServices.db,activeUser.uid,DB.sync.lastSyncAt,change=>{if(deleteCloudInProgress)return;if(applyRemoteChange(change)){void persistRemote()}},setStatusError)}
+async function initialCloudMerge(){
+  if(!activeUser||!cloudServices)return;
+  syncBusy=true;setSyncStatus('syncing');
+  try{
+    for(const id of Object.keys(DB.deleted)){if(!DB.tombstones[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp}}
+    const remote=await fetchUserChanges(cloudServices.db,activeUser.uid,Number(DB.sync.lastSyncAt)||0);
+    applyRemoteSet(remote);enqueueMigrationRecords(remote);
+    DB.sync.ownerUid=activeUser.uid;DB.sync.mode='cloud';DB.sync.migrationComplete=true;DB.sync.paused=false;DB.sync.lastSyncAt=remoteHighwater(remote);DB.sync.lastSyncedAt=Date.now();
+    syncBusy=false;await persistRemote();startCloudListeners();await flushOutbox();syncErrorShown=false;
+  }catch(error){syncBusy=false;await Store.save(DB);setStatusError(error)}
+}
+async function handleAuthUser(user){
+  if(handlingUid===user?.uid)return;handlingUid=user?.uid||'signed-out';
+  try{
+    if(!user){activeUser=null;stopCloudListeners();if(DB?.sync?.mode==='cloud')DB.sync.mode='local';setSyncStatus();if(DB?.sync)await Store.save(DB);if(DB?.sync?.mode==='welcome')showWelcome();else showMain();return}
+    if(DB.sync.ownerUid&&DB.sync.ownerUid!==user.uid){const choice=await askChoice({title:'Switch Google account?',msg:'This device has local journal data linked to a different Google account. Clear the local copy to continue? The other account’s cloud copy will remain available when you sign back in.',choices:[{value:'cancel',label:'Cancel'},{value:'switch',label:'Clear & switch',class:'dn'}]});if(choice!=='switch'){await signOutEverywhere();return}stopCloudListeners();const clean=Store.normalize({});Object.assign(DB,{trades:clean.trades,notes:clean.notes,dayNotes:clean.dayNotes,deleted:clean.deleted,tombstones:clean.tombstones,tags:clean.tags,settings:clean.settings,sync:clean.sync});DB.sync.ownerUid=user.uid;DB.sync.mode='cloud';lastDataSnapshot=dataSnapshot(DB);await Store.save(DB)}
+    activeUser=user;DB.sync.ownerUid=user.uid;DB.sync.ownerName=user.displayName||DB.sync.ownerName;DB.sync.ownerEmail=user.email||DB.sync.ownerEmail;DB.sync.ownerPhoto=user.photoURL||DB.sync.ownerPhoto;DB.sync.mode='cloud';DB.sync.paused=false;showMain();
+    if(!DB.sync.migrationComplete)await initialCloudMerge();else{startCloudListeners();void syncNow()}
+  }finally{handlingUid=null;updateSyncStatus();if(SH.stack.length)drawSheet()}
+}
+async function initializeCloud(){
+  if(!hasFirebaseConfig()){syncStatus='setup';updateSyncStatus();return}
+  try{cloudServices=initializeFirebase();authUnsubscribe=observeAuth(user=>{void handleAuthUser(user)},setStatusError)}catch(error){setStatusError(error)}
+}
+async function startGoogleSignIn(){
+  if(!hasFirebaseConfig()){toast('Firebase setup is not complete yet');return}
+  try{await signInWithGoogle()}catch(error){if(error?.code==='SIGN_IN_CANCELED'||error?.code==='auth/popup-closed-by-user')return;setStatusError(error);toast('Google sign-in failed. Check Firebase setup and try again.')}
+}
+async function flushOutbox(){
+  if(flushPromise)return flushPromise;
+  if(!DB||!activeUser||!cloudServices||activeUser.uid!==DB.sync.ownerUid||!DB.sync.migrationComplete||DB.sync.paused){updateSyncStatus();return}
+  if(!navigator.onLine){setSyncStatus('offline');return}
+  flushPromise=(async()=>{syncBusy=true;updateSyncStatus();try{
+    while(DB.sync.outbox.length&&activeUser&&activeUser.uid===DB.sync.ownerUid&&!DB.sync.paused){const op=DB.sync.outbox[0];await commitSyncOperation(cloudServices.db,activeUser.uid,op);if(DB.sync.outbox[0]?.opId===op.opId)DB.sync.outbox.shift();await Store.save(DB)}
+    DB.sync.lastSyncedAt=Date.now();syncBusy=false;syncErrorShown=false;await Store.save(DB);setSyncStatus('synced');
+  }catch(error){syncBusy=false;setStatusError(error);if(flushTimer)clearTimeout(flushTimer);flushTimer=setTimeout(()=>{flushTimer=null;flushPromise=null;void flushOutbox()},5000)}finally{if(syncBusy)syncBusy=false;flushPromise=null;updateSyncStatus()}})();return flushPromise
+}
+async function syncNow(){
+  if(!activeUser||!cloudServices){toast('Sign in with Google to sync this journal');return}
+  if(!navigator.onLine){setSyncStatus('offline');toast('Offline. Changes are saved and will sync later.');return}
+  if(!DB.sync.migrationComplete){await initialCloudMerge();return}
+  if(syncBusy)return;
+  syncBusy=true;setSyncStatus('syncing');
+  try{const since=Math.max(0,(Number(DB.sync.lastSyncAt)||0)-300000),remote=await fetchUserChanges(cloudServices.db,activeUser.uid,since);applyRemoteSet(remote);DB.sync.lastSyncAt=remoteHighwater(remote);DB.sync.lastSyncedAt=Date.now();syncBusy=false;await persistRemote();startCloudListeners();await flushOutbox();syncErrorShown=false}
+  catch(error){syncBusy=false;setStatusError(error)}finally{syncBusy=false;updateSyncStatus()}
+}
+async function signOutAccount(){
+  const choice=await askChoice({title:'Sign out?',msg:'Keep the journal on this device, or clear the local copy? Pending changes stay local if you keep it.',choices:[{value:'cancel',label:'Cancel'},{value:'keep',label:'Keep local'},{value:'clear',label:'Clear local',class:'dn'}]});
+  if(!choice||choice==='cancel')return;
+  if(choice==='clear'){const fresh=Store.normalize({});fresh.sync.mode='local';Object.assign(DB,{trades:fresh.trades,notes:fresh.notes,dayNotes:fresh.dayNotes,deleted:fresh.deleted,tombstones:fresh.tombstones,tags:fresh.tags,settings:fresh.settings,sync:fresh.sync});lastDataSnapshot=dataSnapshot(DB)}
+  else DB.sync.mode='local';
+  activeUser=null;stopCloudListeners();await Store.save(DB);try{await signOutEverywhere()}catch(error){console.warn('Firebase sign-out error',error)}showMain();updateSyncStatus();if(SH.stack.length)drawSheet();toast(choice==='keep'?'Signed out. Local journal kept.':'Signed out. Local journal cleared.');
+}
+async function deleteCloudData(){
+  if(!activeUser||!cloudServices)return;
+  if(!await ask({title:'Delete cloud data?',msg:'This permanently deletes this account’s Firestore journal copy and clears pending uploads. The journal on this device stays here.',ok:'Delete cloud data',danger:true}))return;
+  deleteCloudInProgress=true;stopCloudListeners();setSyncStatus('syncing');
+  try{await deleteAllUserCloudData(cloudServices.db,activeUser.uid);DB.sync.outbox=[];DB.sync.lastSyncAt=remoteHighwater({});DB.sync.lastSyncedAt=Date.now();DB.sync.migrationComplete=true;await Store.save(DB);startCloudListeners();toast('Cloud data deleted. Local journal kept.')}
+  catch(error){setStatusError(error)}finally{deleteCloudInProgress=false;updateSyncStatus()}
+}
+window.addEventListener('online',()=>{syncErrorShown=false;if(activeUser){if(!DB.sync.migrationComplete)void initialCloudMerge();else void syncNow()}else updateSyncStatus()});
+window.addEventListener('offline',()=>{setSyncStatus('offline')});
 
 /* ================= CSV IMPORT ================= */
 function parseCSV(text){text=text.replace(/^\uFEFF/,'');const rows=[];let row=[],f='',q=false;
@@ -72,8 +247,8 @@ function importCSV(text){
   let added=0,dup=0,gone=0,bad=0,sum=0;
   for(const r of rows.slice(1)){const g=n=>ix(n)>=0?(r[ix(n)]||'').trim():'';
     const ticket=g('ticket');if(!ticket||!g('closing_time_utc')){bad++;continue}
-    if(DB.trades[ticket]){dup++;continue}if(DB.deleted[ticket]){gone++;continue}
-    const t={ticket,open:g('opening_time_utc'),close:g('closing_time_utc'),type:g('type').toLowerCase(),lots:num(g('lots')),symbol:g('symbol'),
+    if(DB.trades[ticket]){dup++;continue}if(DB.deleted[ticket]||DB.tombstones[ticket]){gone++;continue}
+    const t={ticket,csvImported:true,open:g('opening_time_utc'),close:g('closing_time_utc'),type:g('type').toLowerCase(),lots:num(g('lots')),symbol:g('symbol'),
       op:pnum(g('opening_price'))||0,cp:pnum(g('closing_price'))||0,sl:pnum(g('stop_loss')),tp:pnum(g('take_profit')),
       comm:num(g('commission')),swap:num(g('swap')),profit:num(g('profit')),reason:g('close_reason')};
     DB.trades[ticket]=t;added++;sum+=net(t)}
@@ -190,7 +365,7 @@ async function delTrades(ids,fromSheetId){
   ids.forEach(i=>{if(DB.trades[i]){DB.deleted[i]=DB.trades[i];delete DB.trades[i]}});save();
   while(SH.stack.length&&ids.includes(SH.stack[SH.stack.length-1].key))SH.stack.pop();
   VIEW.sel.clear();VIEW.selMode=false;if(SH.stack.length)drawSheet();else $('#ov').classList.remove('show');render();
-  toast(ids.length>1?`${ids.length} trades deleted`:'Trade deleted','Undo',()=>{ids.forEach(i=>{if(DB.deleted[i]){DB.trades[i]=DB.deleted[i];delete DB.deleted[i]}});save();render();if(SH.stack.length)drawSheet()})}
+  toast(ids.length>1?`${ids.length} trades deleted`:'Trade deleted','Undo',()=>{ids.forEach(i=>{if(DB.deleted[i]){DB.trades[i]=DB.deleted[i];delete DB.deleted[i];delete DB.tombstones[i]}});save();render();if(SH.stack.length)drawSheet()})}
 
 /* ---- filters sheet ---- */
 function filterSheet(){const syms=[...new Set(ALL().map(t=>t.symbol))].sort(),reasons=[...new Set(ALL().map(t=>t.reason).filter(Boolean))];
@@ -203,8 +378,14 @@ function filterSheet(){const syms=[...new Set(ALL().map(t=>t.symbol))].sort(),re
   <button class="btn" data-clear="all">Clear all filters</button>`}
 
 /* ---- settings + tags ---- */
+function accountMarkup(){
+  const signed=!!activeUser,name=activeUser?.displayName||DB.sync.ownerName||'Google account',email=activeUser?.email||DB.sync.ownerEmail||'',photo=activeUser?.photoURL||DB.sync.ownerPhoto||'';
+  return `<div class="gh">Account</div><div class="card list">${signed?`<div class="account-user">${photo?`<img src="${esc(photo)}" alt="">`:''}<div><b>${esc(name)}</b><div class="mut tiny">${esc(email)}</div></div></div>`:`<div class="li"><span>${DB.sync.ownerUid?'Signed out · local journal kept':'Local-only mode'}</span><span class="sp"></span></div>`}
+  <div class="li"><span>Sync status</span><span class="sp"></span><span class="v" id="syncDetails"></span></div><div class="li"><span>Last synced</span><span class="sp"></span><span class="v" id="lastSync">${DB.sync.lastSyncedAt?new Date(DB.sync.lastSyncedAt).toLocaleString():'Never'}</span></div>
+  ${signed?`<button class="li" style="width:100%;color:var(--tint)" data-syncnow>Sync now</button><button class="li" style="width:100%;color:var(--tint)" data-signout>Sign out</button><button class="li" style="width:100%;color:var(--dn)" data-deletecloud>Delete cloud data</button>`:`<button class="li" style="width:100%;color:var(--tint)" data-signin>Continue with Google</button><div class="mut tiny" style="padding:0 16px 12px">${esc(email?`Previous account: ${email}. Sign in with that account to resume sync.`:'Sign in later to merge this device’s local journal with the cloud copy.')}</div>`}</div>`
+}
 function settingsSheet(){const th=DB.settings.theme||'auto',nd=Object.keys(DB.deleted).length;
-  return head('Settings')+`<div class="gh">Appearance</div><div class="seg">${['auto','light','dark'].map(x=>`<button data-theme="${x}" class="${th===x?'on':''}">${x[0].toUpperCase()+x.slice(1)}</button>`).join('')}</div>
+  return head('Settings')+accountMarkup()+`<div class="gh">Appearance</div><div class="seg">${['auto','light','dark'].map(x=>`<button data-theme="${x}" class="${th===x?'on':''}">${x[0].toUpperCase()+x.slice(1)}</button>`).join('')}</div>
   <div class="gh">Display</div><div class="card list"><div class="fld"><label>Timezone (UTC + hours)</label><input data-set="off" type="number" step="0.5" value="${DB.settings.offsetMin/60}"></div>
   <div class="fld"><label>Currency label</label><input data-set="cur" type="text" value="${esc(cur())}" placeholder="$ or USC"></div></div>
   <div class="mut tiny" style="margin:-4px 8px 8px">Cent account? Use “USC”. The timezone decides which calendar day a trade belongs to.</div>
@@ -330,6 +511,12 @@ function applyTheme(){const th=DB.settings.theme||'auto';document.documentElemen
 function navMonth(d){if(VIEW.range==='all')return;VIEW.m+=d;if(VIEW.m<0){VIEW.m=11;VIEW.y--}if(VIEW.m>11){VIEW.m=0;VIEW.y++}render()}
 document.addEventListener('click',async e=>{const t=e.target,C=s=>t.closest(s);let x;
   if(C('#tAct'))return;
+  if(C('[data-welcome-local]')){DB.sync.mode='local';await save();showMain();return}
+  if(C('[data-welcome-google]')||C('[data-signin]'))return startGoogleSignIn();
+  if(C('#btnSync')){if(activeUser)return syncNow();return pushSheet(settingsSheet,'settings')}
+  if(C('[data-syncnow]'))return syncNow();
+  if(C('[data-signout]'))return signOutAccount();
+  if(C('[data-deletecloud]'))return deleteCloudData();
   if(C('[data-close]')||t===$('#ov'))return closeAll();
   if(C('[data-back]'))return popSheet();
   if((x=C('#tabs button'))){tap();VIEW.tab=x.dataset.tab;VIEW.selMode=false;VIEW.sel.clear();$('#view').classList.remove('view-in');render();void $('#view').offsetWidth;$('#view').classList.add('view-in');return scrollTo(0,0)}
@@ -362,9 +549,9 @@ document.addEventListener('click',async e=>{const t=e.target,C=s=>t.closest(s);l
   if(C('[data-addtag]')){const n=await ask({title:'New reason tag',input:true,ok:'Add'});if(n&&!DB.tags.includes(n)){DB.tags.push(n);save();drawSheet()}return}
   if((x=C('[data-rn]'))){const o=x.dataset.rn,n=await ask({title:'Rename tag',input:true,value:o,ok:'Rename'});if(n&&n!==o&&!DB.tags.includes(n)){DB.tags[DB.tags.indexOf(o)]=n;Object.values(DB.notes).forEach(z=>{if(z.tags){const i=z.tags.indexOf(o);if(i>=0)z.tags[i]=n}});if(F.tag===o)F.tag=n;save();drawSheet()}return}
   if((x=C('[data-dt]'))){const o=x.dataset.dt;if(await ask({title:`Delete “${o}”?`,msg:'It will be removed from all trades that use it.',ok:'Delete',danger:true})){DB.tags=DB.tags.filter(g=>g!==o);Object.values(DB.notes).forEach(z=>{if(z.tags)z.tags=z.tags.filter(g=>g!==o)});if(F.tag===o)F.tag=null;save();drawSheet()}return}
-  if(C('[data-bk="exp"]')){await shareFile('pnl-journal-backup.json',JSON.stringify(DB,null,2),'application/json');return}
-  if(C('[data-restore]')){Object.values(DB.deleted).forEach(t=>DB.trades[t.ticket]=t);DB.deleted={};save();toast('Deleted trades restored');return drawSheet()}
-  if(C('[data-wipe]')){if(await ask({title:'Delete everything?',msg:'All trades, notes and settings on this device will be erased.',ok:'Erase',danger:true})){DB.trades={};DB.notes={};DB.dayNotes={};DB.deleted={};save();closeAll()}return}
+  if(C('[data-bk="exp"]')){await shareFile('pnl-journal-backup.json',JSON.stringify(dataSnapshot(DB),null,2),'application/json');return}
+  if(C('[data-restore]')){Object.values(DB.deleted).forEach(t=>{DB.trades[t.ticket]=t;delete DB.tombstones[t.ticket]});DB.deleted={};save();toast('Deleted trades restored');return drawSheet()}
+  if(C('[data-wipe]')){if(await ask({title:'Delete everything?',msg:'This clears the local journal and syncs the deletion to this Google account. Other signed-in devices will remove these trades too.',ok:'Erase',danger:true})){DB.trades={};DB.notes={};DB.dayNotes={};DB.deleted={};save();closeAll()}return}
 });
 document.addEventListener('input',e=>{const a=e.target;
   if(a.matches('[data-note]')){(DB.notes[a.dataset.note]??={tags:[],text:''}).text=a.value;save()}
@@ -372,7 +559,7 @@ document.addEventListener('input',e=>{const a=e.target;
   else if(a.matches('[data-set="off"]')){DB.settings.offsetMin=Math.round((parseFloat(a.value)||0)*60);save()}
   else if(a.matches('[data-set="cur"]')){DB.settings.currency=a.value||'$';save()}
   else if(a.id==='q'){F.q=a.value;$('#tlist').innerHTML=tradeListHTML()}});
-document.addEventListener('change',async e=>{if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;DB=Store.normalize(d);await Store.save(DB);closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
+document.addEventListener('change',async e=>{if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
 let sx=0,sy=0;const V=$('#view');V.addEventListener('touchstart',e=>{sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
 V.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;if(Math.abs(dx)>70&&Math.abs(dy)<45)navMonth(dx<0?1:-1)},{passive:true});
 
@@ -380,7 +567,9 @@ V.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx,dy=e.c
 $('#icF').innerHTML=ic('filter',20);$('#icI').innerHTML=ic('imp',20);$('#icS').innerHTML=ic('sliders',20);
 $('#tabs').innerHTML=[['cal','Calendar','cal'],['trades','Trades','list'],['ins','Insights','chart']].map(([k,l,i])=>`<button data-tab="${k}">${ic(i,26)}${l}</button>`).join('');
 async function boot(){
-  DB=await Store.load();applyTheme();render();
+  DB=await Store.load();lastDataSnapshot=dataSnapshot(DB);applyTheme();render();updateSyncStatus();
+  if(DB.sync.mode==='welcome')showWelcome();else showMain();
+  void initializeCloud();
   if(native){App.addListener('backButton',()=>{if($('#al').classList.contains('show')){$('#al').querySelector('[data-a="0"]')?.click();return}if(SH.stack.length){popSheet();return}App.exitApp()});
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(DB.settings.theme==='auto'){sentTheme=null;syncSystemBars()}})}
 }
