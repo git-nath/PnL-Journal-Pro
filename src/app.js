@@ -19,10 +19,11 @@ import {
 const native=Capacitor.isNativePlatform();
 /* ================= PERSISTENCE (IndexedDB with one-time localStorage migration) ================= */
 const BASE_TAGS=['FOMO','Revenge trade','No stop loss','Oversized lot','Against trend','Early entry','Late entry','Moved SL','News spike','Overtrading','Broke my rules','Good setup, just lost'];
+function validDateKey(value){if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;const date=new Date(`${value}T00:00:00Z`);return !Number.isNaN(date.getTime())&&date.toISOString().slice(0,10)===value}
 const Store=(()=>{const KEY='pnl_journal_v1',DB_NAME='pnl-journal',DB_STORE='journal',LEGACY='pnl_journal_v1';let mem=null,dbPromise=null,queue=Promise.resolve();
   const syncBlank=()=>({mode:'welcome',ownerUid:null,ownerName:null,ownerEmail:null,ownerPhoto:null,lastSyncAt:0,lastSyncedAt:null,migrationComplete:false,paused:false,versions:{trades:{},tombstones:{},notes:{},dayNotes:{},noteTombstones:{},dayNoteTombstones:{},tags:0,settings:0},outbox:[]});
-  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},noteTombstones:{},dayNoteTombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto'},sync:syncBlank()});
-  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.noteTombstones=d.noteTombstones&&typeof d.noteTombstones==='object'?d.noteTombstones:{};d.dayNoteTombstones=d.dayNoteTombstones&&typeof d.dayNoteTombstones==='object'?d.dayNoteTombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes','noteTombstones','dayNoteTombstones'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];for(const op of d.sync.outbox){if(!op?.id)continue;if(op.kind==='deleteNote'&&!op.deletedAt){op.deletedAt=Date.now();d.noteTombstones[op.id]=op.deletedAt;d.sync.versions.noteTombstones[op.id]=op.deletedAt}else if(op.kind==='deleteDayNote'&&!op.deletedAt){op.deletedAt=Date.now();d.dayNoteTombstones[op.id]=op.deletedAt;d.sync.versions.dayNoteTombstones[op.id]=op.deletedAt}}return d};
+  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},noteTombstones:{},dayNoteTombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto',startDate:''},sync:syncBlank()});
+  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.noteTombstones=d.noteTombstones&&typeof d.noteTombstones==='object'?d.noteTombstones:{};d.dayNoteTombstones=d.dayNoteTombstones&&typeof d.dayNoteTombstones==='object'?d.dayNoteTombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!validDateKey(d.settings.startDate))d.settings.startDate='';if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes','noteTombstones','dayNoteTombstones'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];for(const op of d.sync.outbox){if(!op?.id)continue;if(op.kind==='deleteNote'&&!op.deletedAt){op.deletedAt=Date.now();d.noteTombstones[op.id]=op.deletedAt;d.sync.versions.noteTombstones[op.id]=op.deletedAt}else if(op.kind==='deleteDayNote'&&!op.deletedAt){op.deletedAt=Date.now();d.dayNoteTombstones[op.id]=op.deletedAt;d.sync.versions.dayNoteTombstones[op.id]=op.deletedAt}}return d};
   const open=()=>dbPromise||(dbPromise=new Promise((resolve,reject)=>{if(!('indexedDB'in window)){reject(Error('IndexedDB unavailable'));return}const req=indexedDB.open(DB_NAME,1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(DB_STORE))req.result.createObjectStore(DB_STORE)};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||Error('Could not open journal storage'))}));
   const put=async d=>{const db=await open();await new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(d,'state');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Storage write aborted'))})};
   return{normalize,async load(){try{const db=await open();const stored=await new Promise((resolve,reject)=>{const req=db.transaction(DB_STORE,'readonly').objectStore(DB_STORE).get('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)});if(stored){mem=normalize(stored);return mem}
@@ -55,7 +56,7 @@ function recordLocalChanges(){
     const dayKeys=new Set([...Object.keys(previous.dayNotes||{}),...Object.keys(current.dayNotes||{})]);
     for(const id of dayKeys){const before=previous.dayNotes?.[id],after=current.dayNotes?.[id];if(after!==undefined&&after!==before){const stamp=nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;delete DB.dayNoteTombstones[id];delete DB.sync.versions.dayNoteTombstones[id];if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(after||''),updatedAt:stamp}})}else if(before!==undefined&&after===undefined){const stamp=nextVersion('dayNoteTombstones',id);DB.dayNoteTombstones[id]=stamp;DB.sync.versions.dayNoteTombstones[id]=stamp;if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id,deletedAt:stamp})}}
     if(!sameData(previous.tags||[],current.tags||[])){const stamp=nextVersion('tags');DB.sync.versions.tags=stamp;if(queue)queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
-    if(!sameData(previous.settings||{},current.settings||{})){const stamp=nextVersion('settings');DB.sync.versions.settings=stamp;if(queue)queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,updatedAt:stamp}})}
+    if(!sameData(previous.settings||{},current.settings||{})){const stamp=nextVersion('settings');DB.sync.versions.settings=stamp;if(queue)queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,startDate:DB.settings.startDate||'',updatedAt:stamp}})}
   }
   lastDataSnapshot=dataSnapshot(DB);
 }
@@ -85,6 +86,8 @@ const crl=r=>CR[r]||r||'—';
 const tagsOf=t=>DB.notes[t.ticket]?.tags||[];
 const hasNote=t=>{const n=DB.notes[t.ticket];return !!(n&&(n.text||n.tags?.length))};
 const ALL=()=>Object.values(DB.trades);
+function journeyStartDate(){return validDateKey(DB.settings.startDate)?DB.settings.startDate:ALL().map(dayKey).sort()[0]||''}
+function journeyDayCount(start){const today=shift(new Date().toISOString().slice(0,19)).toISOString().slice(0,10),[sy,sm,sd]=start.split('-').map(Number),[ty,tm,td]=today.split('-').map(Number);return Math.floor((Date.UTC(ty,tm-1,td)-Date.UTC(sy,sm-1,sd))/86400000)+1}
 const px=v=>v==null?'—':String(+Number(v).toFixed(5));
 const tap=()=>{if(native)Haptics.impact({style:ImpactStyle.Light}).catch(()=>{})};
 const dur=t=>{const s=(new Date(t.close+'Z')-new Date(t.open+'Z'))/1000;if(!(s>=0))return'—';if(s<60)return Math.round(s)+'s';if(s<3600)return Math.round(s/60)+'m';if(s<86400)return(s/3600).toFixed(1)+'h';return(s/86400).toFixed(1)+'d'};
@@ -146,7 +149,7 @@ function applyRemoteChange(change){
   }else if(kind==='tags'){
     const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('tags')){if(Array.isArray(data.list))DB.tags=[...data.list];DB.sync.versions.tags=stamp;clearSupersededOperation('meta:tags',stamp);changed=true}
   }else if(kind==='settings'){
-    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('settings')){DB.settings={...DB.settings,offsetMin:Number(data.offsetMin)||0,currency:String(data.currency||'$'),theme:['auto','light','dark'].includes(data.theme)?data.theme:'auto'};DB.sync.versions.settings=stamp;clearSupersededOperation('meta:settings',stamp);changed=true}
+    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('settings')){DB.settings={...DB.settings,offsetMin:Number(data.offsetMin)||0,currency:String(data.currency||'$'),theme:['auto','light','dark'].includes(data.theme)?data.theme:'auto',startDate:validDateKey(data.startDate)?data.startDate:(DB.settings.startDate||'')};DB.sync.versions.settings=stamp;clearSupersededOperation('meta:settings',stamp);changed=true}
   }
   if(changed){const stamp=Number(data?.updatedAt||data?.deletedAt)||0;DB.sync.lastSyncAt=Math.max(Number(DB.sync.lastSyncAt)||0,stamp)}
   return changed
@@ -172,7 +175,7 @@ function enqueueMigrationRecords(remote){
   for(const [id,tomb] of Object.entries(DB.noteTombstones)){const cloudT=Number(remoteMap.tombstones.get(`note:${id}`)?.deletedAt)||0,cloudNote=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudNote)queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id,deletedAt:Number(tomb)})}
   for(const [id,tomb] of Object.entries(DB.dayNoteTombstones)){const cloudT=Number(remoteMap.tombstones.get(`dayNote:${id}`)?.deletedAt)||0,cloudNote=Number(remoteMap.dayNotes.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudNote)queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id,deletedAt:Number(tomb)})}
   const localTags=localTimestamp('tags'),cloudTags=Number(remote.tags?.updatedAt)||0;if(!remote.tags||localTags>cloudTags){const stamp=localTags||nextVersion('tags');DB.sync.versions.tags=stamp;queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
-  const localSettings=localTimestamp('settings'),cloudSettings=Number(remote.settings?.updatedAt)||0;if(!remote.settings||localSettings>cloudSettings){const stamp=localSettings||nextVersion('settings');DB.sync.versions.settings=stamp;queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,updatedAt:stamp}})}
+  const localSettings=localTimestamp('settings'),cloudSettings=Number(remote.settings?.updatedAt)||0;if(!remote.settings||localSettings>cloudSettings){const stamp=localSettings||nextVersion('settings');DB.sync.versions.settings=stamp;queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,startDate:DB.settings.startDate||'',updatedAt:stamp}})}
 }
 function remoteHighwater(remote){let max=Number(DB.sync.lastSyncAt)||0;for(const kind of ['trades','notes','dayNotes','tombstones'])for(const d of remote[kind]||[])max=Math.max(max,Number(d.updatedAt||d.deletedAt)||0);max=Math.max(max,Number(remote.tags?.updatedAt)||0,Number(remote.settings?.updatedAt)||0);return max}
 function startCloudListeners(){stopCloudListeners();if(!activeUser||!cloudServices||DB.sync.paused)return;cloudUnsubscribe=watchUserChanges(cloudServices.db,activeUser.uid,DB.sync.lastSyncAt,change=>{if(deleteCloudInProgress)return;if(applyRemoteChange(change)){void persistRemote()}},setStatusError)}
@@ -415,10 +418,11 @@ function accountMarkup(){
   ${signed?`<button class="li" style="width:100%;color:var(--tint)" data-syncnow>Sync now</button><button class="li" style="width:100%;color:var(--tint)" data-signout>Sign out</button><button class="li" style="width:100%;color:var(--dn)" data-deletecloud>Delete cloud data</button>`:`<button class="li" style="width:100%;color:var(--tint)" data-signin>Continue with Google</button><div class="mut tiny" style="padding:0 16px 12px">${esc(email?`Previous account: ${email}. Sign in with that account to resume sync.`:'Sign in later to merge this device’s local journal with the cloud copy.')}</div>`}</div>`
 }
 function settingsSheet(){const th=DB.settings.theme||'auto',nd=Object.keys(DB.deleted).length;
-  const purge=purgeCountsBefore(DEFAULT_PURGE_DATE);
+  const purge=purgeCountsBefore(DEFAULT_PURGE_DATE),startDate=journeyStartDate();
   return head('Settings')+accountMarkup()+`<div class="gh">Appearance</div><div class="seg">${['auto','light','dark'].map(x=>`<button data-theme="${x}" class="${th===x?'on':''}">${x[0].toUpperCase()+x.slice(1)}</button>`).join('')}</div>
   <div class="gh">Display</div><div class="card list"><div class="fld"><label>Timezone (UTC + hours)</label><input data-set="off" type="number" step="0.5" value="${DB.settings.offsetMin/60}"></div>
-  <div class="fld"><label>Currency label</label><input data-set="cur" type="text" value="${esc(cur())}" placeholder="$ or USC"></div></div>
+  <div class="fld"><label>Currency label</label><input data-set="cur" type="text" value="${esc(cur())}" placeholder="$ or USC"></div>
+  <div class="fld"><label for="journeyStartDate">Journey start date</label><input id="journeyStartDate" data-set="start" type="date" value="${startDate}" style="width:auto;max-width:58%"></div></div>
   <div class="mut tiny" style="margin:-4px 8px 8px">Cent account? Use “USC”. The timezone decides which calendar day a trade belongs to.</div>
   <div class="gh">Journal</div><div class="card list"><button class="li" style="width:100%" data-opentags><span>Manage reason tags</span><span class="sp"></span><span class="v">${DB.tags.length}</span>${ic('cr',16)}</button></div>
   <div class="gh">Data · ${ALL().length} trades on this device</div><div class="card list">
@@ -464,18 +468,19 @@ function calHTML(){
   const mts=ALL().filter(t=>match(t)&&inMonth(t)),S=stats(mts),byDay={};mts.forEach(t=>(byDay[dayKey(t)]??=[]).push(t));
   const keys=Object.keys(byDay).sort(),dn=keys.map(k=>byDay[k].reduce((s,t)=>s+net(t),0));let c=0;const cum=[0].concat(dn.map(x=>c+=x));
   const first=(new Date(Date.UTC(VIEW.y,VIEW.m,1)).getUTCDay()+6)%7,dim=new Date(Date.UTC(VIEW.y,VIEW.m+1,0)).getUTCDate(),maxA=Math.max(1,...dn.map(Math.abs));
-  const today=shift(new Date().toISOString().slice(0,19)).toISOString().slice(0,10);
+  const today=shift(new Date().toISOString().slice(0,19)).toISOString().slice(0,10),startDate=journeyStartDate();
   let g=DOW.map(d=>`<div class="dow">${d}</div>`).join('')+'<div class="dow">Wk</div>';const weeks=Math.ceil((first+dim)/7);let day=1-first;
   for(let w=0;w<weeks;w++){let wn=0,wc=0;
     for(let k=0;k<7;k++,day++){if(day<1||day>dim){g+='<div class="cell e"></div>';continue}
       const key=`${VIEW.y}-${String(VIEW.m+1).padStart(2,'0')}-${String(day).padStart(2,'0')}`,a=byDay[key];
-      if(!a){g+=`<div class="cell ${key===today?'tdy':''}" data-day="${key}"><div class="d">${day}</div></div>`;continue}
+      if(!a){const cellClasses=['cell',key===today?'tdy':'',key===startDate?'start':''].filter(Boolean).join(' ');g+=`<div class="${cellClasses}" data-day="${key}"><div class="d">${day}</div></div>`;continue}
       const x=a.reduce((s,t)=>s+net(t),0);wn+=x;wc+=a.length;const al=(.14+.5*Math.abs(x)/maxA).toFixed(2);
       const bg=x>0?`rgba(52,199,89,${al})`:x<0?`rgba(255,59,48,${al})`:'var(--grp2)';const unrev=reviewCount(a)>0,noted=a.some(hasNote)||DB.dayNotes[key];
-      g+=`<div class="cell ${key===today?'tdy':''}" data-day="${key}" style="background:${bg}">${unrev?'<i class="w"></i>':noted?'<i class="k"></i>':''}<div class="d">${day}</div><div class="p ${cls(x)}">${compact(x)}</div><div class="n">${a.length}t</div></div>`}
+      const cellClasses=['cell',key===today?'tdy':'',key===startDate?'start':''].filter(Boolean).join(' ');
+      g+=`<div class="${cellClasses}" data-day="${key}" style="background:${bg}">${unrev?'<i class="w"></i>':noted?'<i class="k"></i>':''}<div class="d">${day}</div><div class="p ${cls(x)}">${compact(x)}</div><div class="n">${a.length}t</div></div>`}
     g+=`<div class="cell wk"><div class="d">W${w+1}</div><div class="p ${cls(wn)}">${wc?compact(wn):'–'}</div><div class="n">${wc?wc+'t':''}</div></div>`}
   const rc=reviewCount(mts),bi=dn.indexOf(Math.max(...dn)),wi=dn.indexOf(Math.min(...dn));
-  return periodBar(false)+`<div class="card hero"><div class="lab">Net PnL · ${MONTHS[VIEW.m]}</div><div class="big ${cls(S.net)}">${money(S.net)}</div>
+  return periodBar(false)+(startDate?`<button class="journey-chip" data-journey-start><span class="journey-flag" aria-hidden="true">⚑</span><span>Journey start · Day ${journeyDayCount(startDate)}</span></button>`:'')+`<div class="card hero"><div class="lab">Net PnL · ${MONTHS[VIEW.m]}</div><div class="big ${cls(S.net)}">${money(S.net)}</div>
     <div class="sub">${S.n} trades · ${S.wins} won · ${S.losses} lost</div><div class="spark">${lineSVG(cum,70)}</div>
     <div class="kpis k4"><div class="tile"><span>Win rate</span><b>${S.wr.toFixed(0)}%</b></div><div class="tile"><span>Profit factor</span><b>${S.pf===Infinity?'∞':S.pf.toFixed(2)}</b></div>
     <div class="tile"><span>Green days</span><b class="pos">${dn.filter(x=>x>0).length}</b></div><div class="tile"><span>Red days</span><b class="neg">${dn.filter(x=>x<0).length}</b></div></div></div>
@@ -553,12 +558,13 @@ document.addEventListener('click',async e=>{const t=e.target,C=s=>t.closest(s);l
   if(C('[data-deletecloud]'))return deleteCloudData();
   if(C('[data-close]')||t===$('#ov'))return closeAll();
   if(C('[data-back]'))return popSheet();
-  if((x=C('#tabs button'))){tap();VIEW.tab=x.dataset.tab;VIEW.selMode=false;VIEW.sel.clear();$('#view').classList.remove('view-in');render();void $('#view').offsetWidth;$('#view').classList.add('view-in');return scrollTo(0,0)}
+  if((x=C('#tabs button'))){tap();VIEW.tab=x.dataset.tab;if(VIEW.tab==='cal')VIEW.range='month';VIEW.selMode=false;VIEW.sel.clear();$('#view').classList.remove('view-in');render();void $('#view').offsetWidth;$('#view').classList.add('view-in');return scrollTo(0,0)}
   if((x=C('[data-clear]')))return clearFilter(x.dataset.clear);
   if((x=C('[data-fs]'))){const k=x.dataset.fs;return setFilter(k,(k==='hour'||k==='dow')?+x.dataset.v:x.dataset.v)}
   if((x=C('[data-f]'))){const k=x.dataset.f;return setFilter(k,(k==='hour'||k==='dow')?+x.dataset.v:x.dataset.v)}
   if((x=C('[data-nav]')))return navMonth(+x.dataset.nav);
   if(C('[data-today]')){VIEW.y=nd.getFullYear();VIEW.m=nd.getMonth();return render()}
+  if(C('[data-journey-start]')){const start=journeyStartDate();if(!start)return;VIEW.tab='cal';VIEW.range='month';VIEW.y=Number(start.slice(0,4));VIEW.m=Number(start.slice(5,7))-1;render();const cell=document.querySelector(`.calg [data-day="${start}"]`);if(cell){cell.scrollIntoView({behavior:'smooth',block:'center'});cell.classList.add('start-pulse');setTimeout(()=>cell.classList.remove('start-pulse'),1200)}pushSheet(()=>daySheet(start),'day');return}
   if((x=C('[data-range]'))){VIEW.range=x.dataset.range;return render()}
   if((x=C('[data-sort]'))){VIEW.sort=x.dataset.sort;return render()}
   if(C('[data-selmode]')){VIEW.selMode=!VIEW.selMode;VIEW.sel.clear();return render()}
@@ -595,7 +601,7 @@ document.addEventListener('input',e=>{const a=e.target;
   else if(a.matches('[data-set="off"]')){DB.settings.offsetMin=Math.round((parseFloat(a.value)||0)*60);save()}
   else if(a.matches('[data-set="cur"]')){DB.settings.currency=a.value||'$';save()}
   else if(a.id==='q'){F.q=a.value;$('#tlist').innerHTML=tradeListHTML()}});
-document.addEventListener('change',async e=>{if(e.target.id==='purgeBefore'){const preview=$('#purgePreview');if(preview)preview.textContent=purgePreviewText(purgeCountsBefore(e.target.value))}else if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
+document.addEventListener('change',async e=>{if(e.target.id==='purgeBefore'){const preview=$('#purgePreview');if(preview)preview.textContent=purgePreviewText(purgeCountsBefore(e.target.value))}else if(e.target.id==='journeyStartDate'){const start=validDateKey(e.target.value)?e.target.value:'';if(DB.settings.startDate!==start){DB.settings.startDate=start;const effective=journeyStartDate();if(effective){VIEW.tab='cal';VIEW.range='month';VIEW.y=Number(effective.slice(0,4));VIEW.m=Number(effective.slice(5,7))-1}save();render();if(SH.stack.length)drawSheet()}}else if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
 let sx=0,sy=0;const V=$('#view');V.addEventListener('touchstart',e=>{sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
 V.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;if(Math.abs(dx)>70&&Math.abs(dy)<45)navMonth(dx<0?1:-1)},{passive:true});
 
