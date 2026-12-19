@@ -1,6 +1,6 @@
 # Firebase setup for PnL Pro
 
-Firebase project setup is intentionally separate from the Classic app. Register only `com.gitnath.pnljournalpro` in this project.
+Firebase project setup is intentionally separate from the Classic app. The configured Pro project is `pnl-journal-pro-86d49`; register only `com.gitnath.pnljournalpro` in it.
 
 ## 1. Create the project and services
 
@@ -33,7 +33,7 @@ That file is ignored by Git. Do not put a service-account JSON file in the app.
 
 ## 3. Register the web app and fill the one config file
 
-Under **Project settings → Your apps → Add app → Web**, register the PnL Pro browser app. Copy the Firebase web config values into [`src/firebaseConfig.js`](./src/firebaseConfig.js):
+Under **Project settings → Your apps → Add app → Web**, register the PnL Pro browser app. Its web config is already in [`src/firebaseConfig.js`](./src/firebaseConfig.js). If you recreate the web app, copy these Firebase web config values into that file:
 
 | File field | Firebase console field |
 | --- | --- |
@@ -64,12 +64,11 @@ cd ..
 Install the debug APK at `android/app/build/outputs/apk/debug/app-debug.apk` on the phone. For Hosting, install the Firebase CLI, sign in with the Google account that owns the project, then deploy the rules and website from this directory:
 
 ```powershell
-npm install --global firebase-tools
-firebase login
-firebase deploy --only firestore:rules,hosting --project YOUR_FIREBASE_PROJECT_ID
+pnpm dlx firebase-tools login
+pnpm dlx firebase-tools deploy --only firestore:rules,hosting --project pnl-journal-pro-86d49
 ```
 
-Firebase Hosting will print a URL in the form `https://YOUR_FIREBASE_PROJECT_ID.web.app`. Open that URL on the PC and sign in with the same Google account used on the phone.
+Firebase Hosting will be available at `https://pnl-journal-pro-86d49.web.app`. Open that URL on the PC and sign in with the same Google account used on the phone.
 
 ## 5. Keep the versions separate
 

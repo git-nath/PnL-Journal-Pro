@@ -1,12 +1,12 @@
-// Paste the values from Firebase Console → Project settings → Your apps → Web app.
-// Client config is public by design; Firestore Security Rules protect journal data.
+// PnL Pro Firebase web app config. This client-side config is public by design;
+// Firestore Security Rules enforce access to each user's journal.
 export const firebaseConfig = {
-  apiKey: 'PASTE_API_KEY_HERE',
-  authDomain: 'PASTE_PROJECT_ID_HERE.firebaseapp.com',
-  projectId: 'PASTE_PROJECT_ID_HERE',
-  storageBucket: 'PASTE_STORAGE_BUCKET_HERE',
-  messagingSenderId: 'PASTE_MESSAGING_SENDER_ID_HERE',
-  appId: 'PASTE_WEB_APP_ID_HERE',
+  apiKey: 'AIzaSyD7gNybrAWNg3f39LKOotw79jx_jroU3Oc',
+  authDomain: 'pnl-journal-pro-86d49.firebaseapp.com',
+  projectId: 'pnl-journal-pro-86d49',
+  storageBucket: 'pnl-journal-pro-86d49.firebasestorage.app',
+  messagingSenderId: '116682556782',
+  appId: '1:116682556782:web:daa916aaf78dbbe7ea2d7f',
 };
 
 export function isFirebaseConfigured() {
