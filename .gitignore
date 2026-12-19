@@ -1,4 +1,5 @@
 node_modules/
+.firebase/
 android/.gradle/
 android/build/
 android/app/build/
