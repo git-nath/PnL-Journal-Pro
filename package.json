@@ -1,6 +1,6 @@
 {
   "name": "pnl-journal",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Offline PnL Journal Android app",
   "scripts": {

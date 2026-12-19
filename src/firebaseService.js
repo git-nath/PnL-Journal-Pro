@@ -159,23 +159,31 @@ export async function commitSyncOperation(db, uid, operation) {
       break;
     case 'deleteTrade':
       batch.delete(userDoc(db, uid, 'trades', operation.id));
-      batch.set(userDoc(db, uid, 'tombstones', operation.id), { deletedAt: operation.deletedAt });
+      batch.set(userDoc(db, uid, 'tombstones', operation.id), { entityType: 'trade', recordId: operation.id, deletedAt: operation.deletedAt });
       break;
     case 'restoreTrade':
       batch.delete(userDoc(db, uid, 'tombstones', operation.id));
       batch.set(userDoc(db, uid, 'trades', operation.id), operation.data);
       break;
     case 'note':
+      batch.delete(userDoc(db, uid, 'tombstones', `note:${operation.id}`));
       batch.set(userDoc(db, uid, 'notes', operation.id), operation.data);
       break;
     case 'deleteNote':
       batch.delete(userDoc(db, uid, 'notes', operation.id));
+      batch.set(userDoc(db, uid, 'tombstones', `note:${operation.id}`), {
+        entityType: 'note', recordId: operation.id, deletedAt: Number(operation.deletedAt) || Date.now(),
+      });
       break;
     case 'dayNote':
+      batch.delete(userDoc(db, uid, 'tombstones', `dayNote:${operation.id}`));
       batch.set(userDoc(db, uid, 'dayNotes', operation.id), operation.data);
       break;
     case 'deleteDayNote':
       batch.delete(userDoc(db, uid, 'dayNotes', operation.id));
+      batch.set(userDoc(db, uid, 'tombstones', `dayNote:${operation.id}`), {
+        entityType: 'dayNote', recordId: operation.id, deletedAt: Number(operation.deletedAt) || Date.now(),
+      });
       break;
     case 'tags':
       batch.set(metaDoc(db, uid, 'tags'), operation.data);

@@ -20,9 +20,9 @@ const native=Capacitor.isNativePlatform();
 /* ================= PERSISTENCE (IndexedDB with one-time localStorage migration) ================= */
 const BASE_TAGS=['FOMO','Revenge trade','No stop loss','Oversized lot','Against trend','Early entry','Late entry','Moved SL','News spike','Overtrading','Broke my rules','Good setup, just lost'];
 const Store=(()=>{const KEY='pnl_journal_v1',DB_NAME='pnl-journal',DB_STORE='journal',LEGACY='pnl_journal_v1';let mem=null,dbPromise=null,queue=Promise.resolve();
-  const syncBlank=()=>({mode:'welcome',ownerUid:null,ownerName:null,ownerEmail:null,ownerPhoto:null,lastSyncAt:0,lastSyncedAt:null,migrationComplete:false,paused:false,versions:{trades:{},tombstones:{},notes:{},dayNotes:{},tags:0,settings:0},outbox:[]});
-  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto'},sync:syncBlank()});
-  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];return d};
+  const syncBlank=()=>({mode:'welcome',ownerUid:null,ownerName:null,ownerEmail:null,ownerPhoto:null,lastSyncAt:0,lastSyncedAt:null,migrationComplete:false,paused:false,versions:{trades:{},tombstones:{},notes:{},dayNotes:{},noteTombstones:{},dayNoteTombstones:{},tags:0,settings:0},outbox:[]});
+  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},noteTombstones:{},dayNoteTombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto'},sync:syncBlank()});
+  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.noteTombstones=d.noteTombstones&&typeof d.noteTombstones==='object'?d.noteTombstones:{};d.dayNoteTombstones=d.dayNoteTombstones&&typeof d.dayNoteTombstones==='object'?d.dayNoteTombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes','noteTombstones','dayNoteTombstones'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];for(const op of d.sync.outbox){if(!op?.id)continue;if(op.kind==='deleteNote'&&!op.deletedAt){op.deletedAt=Date.now();d.noteTombstones[op.id]=op.deletedAt;d.sync.versions.noteTombstones[op.id]=op.deletedAt}else if(op.kind==='deleteDayNote'&&!op.deletedAt){op.deletedAt=Date.now();d.dayNoteTombstones[op.id]=op.deletedAt;d.sync.versions.dayNoteTombstones[op.id]=op.deletedAt}}return d};
   const open=()=>dbPromise||(dbPromise=new Promise((resolve,reject)=>{if(!('indexedDB'in window)){reject(Error('IndexedDB unavailable'));return}const req=indexedDB.open(DB_NAME,1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(DB_STORE))req.result.createObjectStore(DB_STORE)};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||Error('Could not open journal storage'))}));
   const put=async d=>{const db=await open();await new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(d,'state');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Storage write aborted'))})};
   return{normalize,async load(){try{const db=await open();const stored=await new Promise((resolve,reject)=>{const req=db.transaction(DB_STORE,'readonly').objectStore(DB_STORE).get('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)});if(stored){mem=normalize(stored);return mem}
@@ -35,7 +35,7 @@ let syncStatus='setup',syncBusy=false,handledUid=null,handlingUid=null,flushTime
 const dataSnapshot=d=>{const x={...d};delete x.sync;return JSON.parse(JSON.stringify(x))};
 const sameData=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 function queueCloudOperation(op){if(!DB.sync.outbox)DB.sync.outbox=[];op.opId=`${Date.now()}-${Math.random().toString(36).slice(2)}`;const i=DB.sync.outbox.findIndex(x=>x.key===op.key);if(i>=0)DB.sync.outbox[i]=op;else DB.sync.outbox.push(op)}
-function nextVersion(type,id){const v=DB.sync.versions[type];let old=typeof v==='object'?(Number(v[id])||0):(Number(v)||0);if(type==='trades')old=Math.max(old,Number(DB.trades[id]?.updatedAt)||0);if(type==='tombstones')old=Math.max(old,Number(DB.tombstones[id])||0);if(type==='notes')old=Math.max(old,Number(DB.notes[id]?.updatedAt)||0);return Math.max(Date.now(),old+1)}
+function nextVersion(type,id){const v=DB.sync.versions[type];let old=typeof v==='object'?(Number(v[id])||0):(Number(v)||0);if(type==='trades')old=Math.max(old,Number(DB.trades[id]?.updatedAt)||0);if(type==='tombstones')old=Math.max(old,Number(DB.tombstones[id])||0);if(type==='notes')old=Math.max(old,Number(DB.notes[id]?.updatedAt)||0,Number(DB.noteTombstones[id])||0);if(type==='dayNotes')old=Math.max(old,Number(DB.sync.versions.dayNotes[id])||0,Number(DB.dayNoteTombstones[id])||0);if(type==='noteTombstones')old=Math.max(old,Number(DB.noteTombstones[id])||0,Number(DB.notes[id]?.updatedAt)||0);if(type==='dayNoteTombstones')old=Math.max(old,Number(DB.dayNoteTombstones[id])||0,Number(DB.sync.versions.dayNotes[id])||0);return Math.max(Date.now(),old+1)}
 function localOperationEnabled(){return !!(DB.sync.ownerUid&&DB.sync.migrationComplete&&!DB.sync.paused)}
 function recordLocalChanges(){
   if(!DB)return;
@@ -51,9 +51,9 @@ function recordLocalChanges(){
     for(const id of tombstoneIds){const before=previous.tombstones?.[id],after=current.tombstones?.[id];if(after!==undefined&&after!==before&&!previous.trades?.[id]&&!current.trades?.[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
     for(const id of Object.keys(current.deleted||{})){if(!DB.tombstones[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
     const noteIds=new Set([...Object.keys(previous.notes||{}),...Object.keys(current.notes||{})]);
-    for(const id of noteIds){const before=previous.notes?.[id],after=current.notes?.[id];if(after&&(!before||!sameData(before,after))){const stamp=nextVersion('notes',id);DB.notes[id].updatedAt=stamp;DB.sync.versions.notes[id]=stamp;if(queue)queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(DB.notes[id].tags||[])],text:DB.notes[id].text||'',updatedAt:stamp}})}else if(before&&!after&&queue){queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id})}}
+    for(const id of noteIds){const before=previous.notes?.[id],after=current.notes?.[id];if(after&&(!before||!sameData(before,after))){const stamp=nextVersion('notes',id);DB.notes[id].updatedAt=stamp;DB.sync.versions.notes[id]=stamp;delete DB.noteTombstones[id];delete DB.sync.versions.noteTombstones[id];if(queue)queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(DB.notes[id].tags||[])],text:DB.notes[id].text||'',updatedAt:stamp}})}else if(before&&!after){const stamp=nextVersion('noteTombstones',id);DB.noteTombstones[id]=stamp;DB.sync.versions.noteTombstones[id]=stamp;if(queue)queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id,deletedAt:stamp})}}
     const dayKeys=new Set([...Object.keys(previous.dayNotes||{}),...Object.keys(current.dayNotes||{})]);
-    for(const id of dayKeys){const before=previous.dayNotes?.[id],after=current.dayNotes?.[id];if(after!==undefined&&after!==before){const stamp=nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(after||''),updatedAt:stamp}})}else if(before!==undefined&&after===undefined&&queue){queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id})}}
+    for(const id of dayKeys){const before=previous.dayNotes?.[id],after=current.dayNotes?.[id];if(after!==undefined&&after!==before){const stamp=nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;delete DB.dayNoteTombstones[id];delete DB.sync.versions.dayNoteTombstones[id];if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(after||''),updatedAt:stamp}})}else if(before!==undefined&&after===undefined){const stamp=nextVersion('dayNoteTombstones',id);DB.dayNoteTombstones[id]=stamp;DB.sync.versions.dayNoteTombstones[id]=stamp;if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id,deletedAt:stamp})}}
     if(!sameData(previous.tags||[],current.tags||[])){const stamp=nextVersion('tags');DB.sync.versions.tags=stamp;if(queue)queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
     if(!sameData(previous.settings||{},current.settings||{})){const stamp=nextVersion('settings');DB.sync.versions.settings=stamp;if(queue)queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,updatedAt:stamp}})}
   }
@@ -101,9 +101,9 @@ function askChoice(o){return new Promise(res=>{const a=$('#al');a.innerHTML=`<di
 
 /* ================= FIREBASE AUTH + FIRESTORE SYNC ================= */
 const syncVersions=()=>DB.sync.versions;
-const localTimestamp=(kind,id)=>{const v=syncVersions()[kind];if(typeof v==='object')return Number(v[id])||Number(kind==='trades'?DB.trades[id]?.updatedAt:kind==='notes'?DB.notes[id]?.updatedAt:0)||0;return Number(v)||0};
+const localTimestamp=(kind,id)=>{const v=syncVersions()[kind];if(typeof v==='object')return Number(v[id])||Number(kind==='trades'?DB.trades[id]?.updatedAt:kind==='notes'?DB.notes[id]?.updatedAt:kind==='noteTombstones'?DB.noteTombstones[id]:kind==='dayNoteTombstones'?DB.dayNoteTombstones[id]:kind==='dayNotes'?DB.sync.versions.dayNotes[id]:0)||0;return Number(v)||0};
 const pendingTradeOperation=id=>DB.sync.outbox.find(op=>op.key===`trade:${id}`);
-const pendingOperationStamp=op=>Number(op?.kind==='deleteTrade'?op.deletedAt:op?.data?.updatedAt)||0;
+const pendingOperationStamp=op=>Number(op?.kind?.startsWith('delete')?op.deletedAt:op?.data?.updatedAt)||0;
 function clearSupersededOperation(key,stamp){const i=DB.sync.outbox.findIndex(op=>op.key===key);if(i>=0&&pendingOperationStamp(DB.sync.outbox[i])<=stamp)DB.sync.outbox.splice(i,1)}
 function setSyncStatus(s){syncStatus=s;updateSyncStatus()}
 function updateSyncStatus(){
@@ -129,15 +129,20 @@ function stopCloudListeners(){if(cloudUnsubscribe){cloudUnsubscribe();cloudUnsub
 function applyRemoteChange(change){
   if(!DB||!change)return false;const {kind,id,data,removed}=change;let changed=false;
   if(kind==='tombstones'){
-    if(removed){const pending=pendingTradeOperation(id);if(pending?.kind!=='deleteTrade'){if(DB.tombstones[id]){delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];changed=true}}}
+    const entity=data?.entityType||(id.startsWith('note:')?'note':id.startsWith('dayNote:')?'dayNote':null),recordId=String(data?.recordId??(entity&&id.startsWith(`${entity}:`)?id.slice(entity.length+1):id));
+    if(entity==='note'||entity==='dayNote'){
+      const note=entity==='note',key=`${note?'note':'dayNote'}:${recordId}`,map=note?DB.noteTombstones:DB.dayNoteTombstones,version=note?'noteTombstones':'dayNoteTombstones',records=note?DB.notes:DB.dayNotes,localKind=note?'notes':'dayNotes';
+      if(removed){const pending=DB.sync.outbox.find(op=>op.key===key);if(pending?.kind!==(note?'deleteNote':'deleteDayNote')&&map[recordId]){delete map[recordId];delete DB.sync.versions[version][recordId];changed=true}}
+      else{const stamp=Number(data?.deletedAt)||0,pending=DB.sync.outbox.find(op=>op.key===key),local=Math.max(localTimestamp(localKind,recordId),localTimestamp(version,recordId),pending?pendingOperationStamp(pending):0);if(stamp>local){delete records[recordId];map[recordId]=stamp;DB.sync.versions[version][recordId]=stamp;clearSupersededOperation(key,stamp);changed=true}}
+    }else if(removed){const pending=pendingTradeOperation(id);if(pending?.kind!=='deleteTrade'){if(DB.tombstones[id]){delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];changed=true}}}
     else{const stamp=Number(data?.deletedAt)||0,pending=pendingTradeOperation(id),localCsvImport=!!DB.trades[id]?.csvImported,localTomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),localTrade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),pendingRestoreWins=pending?.kind==='restoreTrade'&&pendingOperationStamp(pending)>stamp;if(stamp>localTomb&&(localCsvImport||stamp>=localTrade)&&!pendingRestoreWins){if(DB.trades[id])DB.deleted[id]=DB.trades[id];delete DB.trades[id];DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;const i=DB.sync.outbox.findIndex(op=>op.key===`trade:${id}`);if(i>=0)DB.sync.outbox.splice(i,1);changed=true}}
   }else if(removed){return false}
   else if(kind==='trades'){
     const stamp=Number(data?.updatedAt)||0,pending=pendingTradeOperation(id),tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),trade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),csvBlockedByTombstone=!!data?.csvImported&&tomb>0&&!data?.restoredFromTombstone;if(stamp>tomb&&stamp>trade&&!csvBlockedByTombstone){DB.trades[id]={...data,ticket:id};delete DB.deleted[id];delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];DB.sync.versions.trades[id]=stamp;clearSupersededOperation(`trade:${id}`,stamp);changed=true}
   }else if(kind==='notes'){
-    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('notes',id)){DB.notes[id]={tags:Array.isArray(data.tags)?data.tags:[],text:String(data.text||''),updatedAt:stamp};DB.sync.versions.notes[id]=stamp;clearSupersededOperation(`note:${id}`,stamp);changed=true}
+    const stamp=Number(data?.updatedAt)||0,pending=DB.sync.outbox.find(op=>op.key===`note:${id}`),tomb=Math.max(localTimestamp('noteTombstones',id),pending?.kind==='deleteNote'?pendingOperationStamp(pending):0);if(stamp>Math.max(localTimestamp('notes',id),tomb)){DB.notes[id]={tags:Array.isArray(data.tags)?data.tags:[],text:String(data.text||''),updatedAt:stamp};delete DB.noteTombstones[id];delete DB.sync.versions.noteTombstones[id];DB.sync.versions.notes[id]=stamp;clearSupersededOperation(`note:${id}`,stamp);changed=true}
   }else if(kind==='dayNotes'){
-    const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('dayNotes',id)){DB.dayNotes[id]=String(data.text||'');DB.sync.versions.dayNotes[id]=stamp;clearSupersededOperation(`dayNote:${id}`,stamp);changed=true}
+    const stamp=Number(data?.updatedAt)||0,pending=DB.sync.outbox.find(op=>op.key===`dayNote:${id}`),tomb=Math.max(localTimestamp('dayNoteTombstones',id),pending?.kind==='deleteDayNote'?pendingOperationStamp(pending):0);if(stamp>Math.max(localTimestamp('dayNotes',id),tomb)){DB.dayNotes[id]=String(data.text||'');delete DB.dayNoteTombstones[id];delete DB.sync.versions.dayNoteTombstones[id];DB.sync.versions.dayNotes[id]=stamp;clearSupersededOperation(`dayNote:${id}`,stamp);changed=true}
   }else if(kind==='tags'){
     const stamp=Number(data?.updatedAt)||0;if(stamp>localTimestamp('tags')){if(Array.isArray(data.list))DB.tags=[...data.list];DB.sync.versions.tags=stamp;clearSupersededOperation('meta:tags',stamp);changed=true}
   }else if(kind==='settings'){
@@ -161,8 +166,11 @@ function enqueueMigrationRecords(remote){
     else if(!remoteMap.trades.has(id)||local>cloud){const stamp=local||nextVersion('trades',id);trade.updatedAt=stamp;trade.csvImported=trade.csvImported??!trade.manual;DB.sync.versions.trades[id]=stamp;queueCloudOperation({key:`trade:${id}`,kind:'trade',id,data:{...trade,deleted:false}})}
   }
   for(const [id,trade] of Object.entries(DB.deleted)){const tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id)),cloudT=Number(remoteMap.tombstones.get(id)?.deletedAt)||0,cloudTrade=Number(remoteMap.trades.get(id)?.updatedAt)||0;if(tomb>cloudT&&tomb>=cloudTrade){const stamp=tomb||nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
+  for(const [id,tomb] of Object.entries(DB.tombstones)){const cloudT=Number(remoteMap.tombstones.get(id)?.deletedAt)||0,cloudTrade=Number(remoteMap.trades.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudTrade)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:Number(tomb)})}
   for(const [id,note] of Object.entries(DB.notes)){const local=localTimestamp('notes',id),cloud=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(!remoteMap.notes.has(id)||local>cloud){const stamp=local||nextVersion('notes',id);note.updatedAt=stamp;DB.sync.versions.notes[id]=stamp;queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(note.tags||[])],text:note.text||'',updatedAt:stamp}})}}
   for(const [id,text] of Object.entries(DB.dayNotes)){const local=localTimestamp('dayNotes',id),cloud=Number(remoteMap.dayNotes.get(id)?.updatedAt)||0;if(!remoteMap.dayNotes.has(id)||local>cloud){const stamp=local||nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(text||''),updatedAt:stamp}})}}
+  for(const [id,tomb] of Object.entries(DB.noteTombstones)){const cloudT=Number(remoteMap.tombstones.get(`note:${id}`)?.deletedAt)||0,cloudNote=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudNote)queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id,deletedAt:Number(tomb)})}
+  for(const [id,tomb] of Object.entries(DB.dayNoteTombstones)){const cloudT=Number(remoteMap.tombstones.get(`dayNote:${id}`)?.deletedAt)||0,cloudNote=Number(remoteMap.dayNotes.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudNote)queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id,deletedAt:Number(tomb)})}
   const localTags=localTimestamp('tags'),cloudTags=Number(remote.tags?.updatedAt)||0;if(!remote.tags||localTags>cloudTags){const stamp=localTags||nextVersion('tags');DB.sync.versions.tags=stamp;queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
   const localSettings=localTimestamp('settings'),cloudSettings=Number(remote.settings?.updatedAt)||0;if(!remote.settings||localSettings>cloudSettings){const stamp=localSettings||nextVersion('settings');DB.sync.versions.settings=stamp;queueCloudOperation({key:'meta:settings',kind:'settings',id:'settings',data:{offsetMin:DB.settings.offsetMin,currency:DB.settings.currency,theme:DB.settings.theme,updatedAt:stamp}})}
 }
@@ -183,7 +191,7 @@ async function handleAuthUser(user){
   if(handlingUid===user?.uid)return;handlingUid=user?.uid||'signed-out';
   try{
     if(!user){activeUser=null;stopCloudListeners();if(DB?.sync?.mode==='cloud')DB.sync.mode='local';setSyncStatus();if(DB?.sync)await Store.save(DB);if(DB?.sync?.mode==='welcome')showWelcome();else showMain();return}
-    if(DB.sync.ownerUid&&DB.sync.ownerUid!==user.uid){const choice=await askChoice({title:'Switch Google account?',msg:'This device has local journal data linked to a different Google account. Clear the local copy to continue? The other account’s cloud copy will remain available when you sign back in.',choices:[{value:'cancel',label:'Cancel'},{value:'switch',label:'Clear & switch',class:'dn'}]});if(choice!=='switch'){await signOutEverywhere();return}stopCloudListeners();const clean=Store.normalize({});Object.assign(DB,{trades:clean.trades,notes:clean.notes,dayNotes:clean.dayNotes,deleted:clean.deleted,tombstones:clean.tombstones,tags:clean.tags,settings:clean.settings,sync:clean.sync});DB.sync.ownerUid=user.uid;DB.sync.mode='cloud';lastDataSnapshot=dataSnapshot(DB);await Store.save(DB)}
+    if(DB.sync.ownerUid&&DB.sync.ownerUid!==user.uid){const choice=await askChoice({title:'Switch Google account?',msg:'This device has local journal data linked to a different Google account. Clear the local copy to continue? The other account’s cloud copy will remain available when you sign back in.',choices:[{value:'cancel',label:'Cancel'},{value:'switch',label:'Clear & switch',class:'dn'}]});if(choice!=='switch'){await signOutEverywhere();return}stopCloudListeners();const clean=Store.normalize({});Object.assign(DB,{trades:clean.trades,notes:clean.notes,dayNotes:clean.dayNotes,deleted:clean.deleted,tombstones:clean.tombstones,noteTombstones:clean.noteTombstones,dayNoteTombstones:clean.dayNoteTombstones,tags:clean.tags,settings:clean.settings,sync:clean.sync});DB.sync.ownerUid=user.uid;DB.sync.mode='cloud';lastDataSnapshot=dataSnapshot(DB);await Store.save(DB)}
     activeUser=user;DB.sync.ownerUid=user.uid;DB.sync.ownerName=user.displayName||DB.sync.ownerName;DB.sync.ownerEmail=user.email||DB.sync.ownerEmail;DB.sync.ownerPhoto=user.photoURL||DB.sync.ownerPhoto;DB.sync.mode='cloud';DB.sync.paused=false;showMain();
     if(!DB.sync.migrationComplete)await initialCloudMerge();else{startCloudListeners();void syncNow()}
   }finally{handlingUid=null;updateSyncStatus();if(SH.stack.length)drawSheet()}
@@ -217,7 +225,7 @@ async function syncNow(){
 async function signOutAccount(){
   const choice=await askChoice({title:'Sign out?',msg:'Keep the journal on this device, or clear the local copy? Pending changes stay local if you keep it.',choices:[{value:'cancel',label:'Cancel'},{value:'keep',label:'Keep local'},{value:'clear',label:'Clear local',class:'dn'}]});
   if(!choice||choice==='cancel')return;
-  if(choice==='clear'){const fresh=Store.normalize({});fresh.sync.mode='local';Object.assign(DB,{trades:fresh.trades,notes:fresh.notes,dayNotes:fresh.dayNotes,deleted:fresh.deleted,tombstones:fresh.tombstones,tags:fresh.tags,settings:fresh.settings,sync:fresh.sync});lastDataSnapshot=dataSnapshot(DB)}
+  if(choice==='clear'){const fresh=Store.normalize({});fresh.sync.mode='local';Object.assign(DB,{trades:fresh.trades,notes:fresh.notes,dayNotes:fresh.dayNotes,deleted:fresh.deleted,tombstones:fresh.tombstones,noteTombstones:fresh.noteTombstones,dayNoteTombstones:fresh.dayNoteTombstones,tags:fresh.tags,settings:fresh.settings,sync:fresh.sync});lastDataSnapshot=dataSnapshot(DB)}
   else DB.sync.mode='local';
   activeUser=null;stopCloudListeners();await Store.save(DB);try{await signOutEverywhere()}catch(error){console.warn('Firebase sign-out error',error)}showMain();updateSyncStatus();if(SH.stack.length)drawSheet();toast(choice==='keep'?'Signed out. Local journal kept.':'Signed out. Local journal cleared.');
 }
@@ -378,6 +386,28 @@ function filterSheet(){const syms=[...new Set(ALL().map(t=>t.symbol))].sort(),re
   <button class="btn" data-clear="all">Clear all filters</button>`}
 
 /* ---- settings + tags ---- */
+const DEFAULT_PURGE_DATE='2026-12-18';
+function purgeCountsBefore(cutoff){
+  const empty={tradeIds:[],activeTrades:0,deletedTrades:0,notes:0,dayNotes:0};
+  const parsed=new Date(`${cutoff}T00:00:00Z`);
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(cutoff)||Number.isNaN(parsed.getTime())||parsed.toISOString().slice(0,10)!==cutoff)return empty;
+  const active=[],deleted=[];
+  for(const [id,trade] of Object.entries(DB.trades))if(dayKey(trade)<cutoff)active.push(id);
+  for(const [id,trade] of Object.entries(DB.deleted))if(dayKey(trade)<cutoff)deleted.push(id);
+  const tradeIds=[...new Set([...active,...deleted])];
+  return {tradeIds,activeTrades:active.length,deletedTrades:deleted.length,notes:Object.keys(DB.notes).filter(id=>tradeIds.includes(id)).length,dayNotes:Object.keys(DB.dayNotes).filter(id=>id<cutoff).length};
+}
+function purgePreviewText(c){
+  const trades=c.activeTrades+c.deletedTrades;
+  return `${trades} trade${trades===1?'':'s'} (${c.activeTrades} active, ${c.deletedTrades} deleted), ${c.notes} trade note${c.notes===1?'':'s'}, and ${c.dayNotes} day journal${c.dayNotes===1?'':'s'} before this date will be permanently removed.`;
+}
+async function purgeJournalBefore(cutoff){
+  const c=purgeCountsBefore(cutoff);
+  for(const id of c.tradeIds){const old=DB.trades[id]||DB.deleted[id],stamp=Math.max(nextVersion('tombstones',id),(Number(old?.updatedAt)||0)+1,Date.now());DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;delete DB.trades[id];delete DB.deleted[id]}
+  for(const id of Object.keys(DB.notes))if(c.tradeIds.includes(id))delete DB.notes[id];
+  for(const id of Object.keys(DB.dayNotes))if(id<cutoff)delete DB.dayNotes[id];
+  await save();drawSheet();toast('Older journal entries deleted. Cloud removal will sync when online.');
+}
 function accountMarkup(){
   const signed=!!activeUser,name=activeUser?.displayName||DB.sync.ownerName||'Google account',email=activeUser?.email||DB.sync.ownerEmail||'',photo=activeUser?.photoURL||DB.sync.ownerPhoto||'';
   return `<div class="gh">Account</div><div class="card list">${signed?`<div class="account-user">${photo?`<img src="${esc(photo)}" alt="">`:''}<div><b>${esc(name)}</b><div class="mut tiny">${esc(email)}</div></div></div>`:`<div class="li"><span>${DB.sync.ownerUid?'Signed out · local journal kept':'Local-only mode'}</span><span class="sp"></span></div>`}
@@ -385,6 +415,7 @@ function accountMarkup(){
   ${signed?`<button class="li" style="width:100%;color:var(--tint)" data-syncnow>Sync now</button><button class="li" style="width:100%;color:var(--tint)" data-signout>Sign out</button><button class="li" style="width:100%;color:var(--dn)" data-deletecloud>Delete cloud data</button>`:`<button class="li" style="width:100%;color:var(--tint)" data-signin>Continue with Google</button><div class="mut tiny" style="padding:0 16px 12px">${esc(email?`Previous account: ${email}. Sign in with that account to resume sync.`:'Sign in later to merge this device’s local journal with the cloud copy.')}</div>`}</div>`
 }
 function settingsSheet(){const th=DB.settings.theme||'auto',nd=Object.keys(DB.deleted).length;
+  const purge=purgeCountsBefore(DEFAULT_PURGE_DATE);
   return head('Settings')+accountMarkup()+`<div class="gh">Appearance</div><div class="seg">${['auto','light','dark'].map(x=>`<button data-theme="${x}" class="${th===x?'on':''}">${x[0].toUpperCase()+x.slice(1)}</button>`).join('')}</div>
   <div class="gh">Display</div><div class="card list"><div class="fld"><label>Timezone (UTC + hours)</label><input data-set="off" type="number" step="0.5" value="${DB.settings.offsetMin/60}"></div>
   <div class="fld"><label>Currency label</label><input data-set="cur" type="text" value="${esc(cur())}" placeholder="$ or USC"></div></div>
@@ -395,6 +426,9 @@ function settingsSheet(){const th=DB.settings.theme||'auto',nd=Object.keys(DB.de
   <button class="li" style="width:100%;color:var(--tint)" data-report>Export report (.html)</button>
   <label class="li" style="color:var(--tint)" for="bkIn">Restore backup</label><input type="file" id="bkIn" accept=".json,application/json">
   ${nd?`<button class="li" style="width:100%;color:var(--tint)" data-restore>Restore ${nd} deleted trade${nd>1?'s':''}</button>`:''}
+  <div class="fld"><label for="purgeBefore">Keep entries from</label><input id="purgeBefore" type="date" value="${DEFAULT_PURGE_DATE}" style="width:auto;max-width:58%"></div>
+  <div id="purgePreview" class="mut tiny" style="padding:4px 16px 10px">${esc(purgePreviewText(purge))}</div>
+  <button class="li" style="width:100%;color:var(--dn)" data-purge-before>Permanently delete entries before date</button>
   <button class="li" style="width:100%;color:var(--dn)" data-wipe>Delete everything</button></div>`}
 function tagsSheet(){return head('Reason tags')+`<div class="card list">${DB.tags.map(g=>`<div class="li"><span>${esc(g)}</span><span class="sp"></span><button class="lnk" data-rn="${esc(g)}">${ic('pen',18)}</button><button class="lnk" style="color:var(--dn);margin-left:14px" data-dt="${esc(g)}">${ic('trash',18)}</button></div>`).join('')}</div>
   <button class="btn" data-addtag>${ic('plus',18)}New tag</button>`}
@@ -551,15 +585,17 @@ document.addEventListener('click',async e=>{const t=e.target,C=s=>t.closest(s);l
   if((x=C('[data-dt]'))){const o=x.dataset.dt;if(await ask({title:`Delete “${o}”?`,msg:'It will be removed from all trades that use it.',ok:'Delete',danger:true})){DB.tags=DB.tags.filter(g=>g!==o);Object.values(DB.notes).forEach(z=>{if(z.tags)z.tags=z.tags.filter(g=>g!==o)});if(F.tag===o)F.tag=null;save();drawSheet()}return}
   if(C('[data-bk="exp"]')){await shareFile('pnl-journal-backup.json',JSON.stringify(dataSnapshot(DB),null,2),'application/json');return}
   if(C('[data-restore]')){Object.values(DB.deleted).forEach(t=>{DB.trades[t.ticket]=t;delete DB.tombstones[t.ticket]});DB.deleted={};save();toast('Deleted trades restored');return drawSheet()}
+  if(C('[data-purge-before]')){const cutoff=$('#purgeBefore')?.value||'',c=purgeCountsBefore(cutoff),total=c.activeTrades+c.deletedTrades+c.notes+c.dayNotes;if(!total){toast('No entries found before that date');return}const label=new Date(`${cutoff}T00:00:00Z`).toLocaleDateString(undefined,{year:'numeric',month:'long',day:'numeric',timeZone:'UTC'});if(await ask({title:'Permanently delete older entries?',msg:`${purgePreviewText(c)} This removes them from this phone and your Google cloud journal. Other signed-in devices remove them when they sync. Entries dated ${label} and later stay. This cannot be undone; export a backup first if needed.`,ok:'Delete permanently',danger:true}))await purgeJournalBefore(cutoff);return}
   if(C('[data-wipe]')){if(await ask({title:'Delete everything?',msg:'This clears the local journal and syncs the deletion to this Google account. Other signed-in devices will remove these trades too.',ok:'Erase',danger:true})){DB.trades={};DB.notes={};DB.dayNotes={};DB.deleted={};save();closeAll()}return}
 });
 document.addEventListener('input',e=>{const a=e.target;
   if(a.matches('[data-note]')){(DB.notes[a.dataset.note]??={tags:[],text:''}).text=a.value;save()}
   else if(a.matches('[data-daynote]')){DB.dayNotes[a.dataset.daynote]=a.value;save()}
+  else if(a.id==='purgeBefore'){const preview=$('#purgePreview');if(preview)preview.textContent=purgePreviewText(purgeCountsBefore(a.value))}
   else if(a.matches('[data-set="off"]')){DB.settings.offsetMin=Math.round((parseFloat(a.value)||0)*60);save()}
   else if(a.matches('[data-set="cur"]')){DB.settings.currency=a.value||'$';save()}
   else if(a.id==='q'){F.q=a.value;$('#tlist').innerHTML=tradeListHTML()}});
-document.addEventListener('change',async e=>{if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
+document.addEventListener('change',async e=>{if(e.target.id==='purgeBefore'){const preview=$('#purgePreview');if(preview)preview.textContent=purgePreviewText(purgeCountsBefore(e.target.value))}else if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
 let sx=0,sy=0;const V=$('#view');V.addEventListener('touchstart',e=>{sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
 V.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;if(Math.abs(dx)>70&&Math.abs(dy)<45)navMonth(dx<0?1:-1)},{passive:true});
 
