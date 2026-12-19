@@ -2,8 +2,14 @@
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { App } from '@capacitor/app';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
+import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { Network } from '@capacitor/network';
 import { Share } from '@capacitor/share';
+import { ImageStore, compressImage } from './imageStorage.js';
+import { cleanAnnotations, flattenImage, mergeSlotAnnotations, serializeAnnotations } from './annotations.js';
+import { createAnnotationViewer } from './annotationViewer.js';
+import { deleteDriveFiles, downloadDriveFile, listAppDataFiles, uploadScreenshot } from './driveImages.js';
 import {
   commitSyncOperation,
   deleteAllUserCloudData,
@@ -11,6 +17,7 @@ import {
   hasFirebaseConfig,
   initializeFirebase,
   observeAuth,
+  requestDriveAuthorization,
   signInWithGoogle,
   signOutEverywhere,
   watchUserChanges,
@@ -21,9 +28,9 @@ const native=Capacitor.isNativePlatform();
 const BASE_TAGS=['FOMO','Revenge trade','No stop loss','Oversized lot','Against trend','Early entry','Late entry','Moved SL','News spike','Overtrading','Broke my rules','Good setup, just lost'];
 function validDateKey(value){if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;const date=new Date(`${value}T00:00:00Z`);return !Number.isNaN(date.getTime())&&date.toISOString().slice(0,10)===value}
 const Store=(()=>{const KEY='pnl_journal_v1',DB_NAME='pnl-journal',DB_STORE='journal',LEGACY='pnl_journal_v1';let mem=null,dbPromise=null,queue=Promise.resolve();
-  const syncBlank=()=>({mode:'welcome',ownerUid:null,ownerName:null,ownerEmail:null,ownerPhoto:null,lastSyncAt:0,lastSyncedAt:null,migrationComplete:false,paused:false,versions:{trades:{},tombstones:{},notes:{},dayNotes:{},noteTombstones:{},dayNoteTombstones:{},tags:0,settings:0},outbox:[]});
-  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},noteTombstones:{},dayNoteTombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto',startDate:''},sync:syncBlank()});
-  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.noteTombstones=d.noteTombstones&&typeof d.noteTombstones==='object'?d.noteTombstones:{};d.dayNoteTombstones=d.dayNoteTombstones&&typeof d.dayNoteTombstones==='object'?d.dayNoteTombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!validDateKey(d.settings.startDate))d.settings.startDate='';if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes','noteTombstones','dayNoteTombstones'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];for(const op of d.sync.outbox){if(!op?.id)continue;if(op.kind==='deleteNote'&&!op.deletedAt){op.deletedAt=Date.now();d.noteTombstones[op.id]=op.deletedAt;d.sync.versions.noteTombstones[op.id]=op.deletedAt}else if(op.kind==='deleteDayNote'&&!op.deletedAt){op.deletedAt=Date.now();d.dayNoteTombstones[op.id]=op.deletedAt;d.sync.versions.dayNoteTombstones[op.id]=op.deletedAt}}return d};
+  const syncBlank=()=>({mode:'welcome',ownerUid:null,ownerName:null,ownerEmail:null,ownerPhoto:null,lastSyncAt:0,lastSyncedAt:null,migrationComplete:false,paused:false,driveScopeGranted:false,driveScopeDenied:false,imageQueue:[],versions:{trades:{},tombstones:{},notes:{},dayNotes:{},noteTombstones:{},dayNoteTombstones:{},tags:0,settings:0},outbox:[]});
+  const blank=()=>({trades:{},notes:{},dayNotes:{},deleted:{},tombstones:{},noteTombstones:{},dayNoteTombstones:{},tags:[...BASE_TAGS],settings:{offsetMin:-new Date().getTimezoneOffset(),currency:'$',theme:'auto',startDate:'',imageSyncWifiOnly:true,imageCacheLimitMB:500},sync:syncBlank()});
+  const normalize=d=>{const b=blank();d=d&&typeof d==='object'?d:{};d.trades=d.trades&&typeof d.trades==='object'?d.trades:{};d.notes=d.notes&&typeof d.notes==='object'?d.notes:{};d.dayNotes=d.dayNotes&&typeof d.dayNotes==='object'?d.dayNotes:{};d.deleted=d.deleted&&typeof d.deleted==='object'?d.deleted:{};d.tombstones=d.tombstones&&typeof d.tombstones==='object'?d.tombstones:{};d.noteTombstones=d.noteTombstones&&typeof d.noteTombstones==='object'?d.noteTombstones:{};d.dayNoteTombstones=d.dayNoteTombstones&&typeof d.dayNoteTombstones==='object'?d.dayNoteTombstones:{};d.settings=Object.assign(b.settings,d.settings||{});if(!validDateKey(d.settings.startDate))d.settings.startDate='';d.settings.imageSyncWifiOnly=d.settings.imageSyncWifiOnly!==false;d.settings.imageCacheLimitMB=Math.max(50,Math.min(5000,Number(d.settings.imageCacheLimitMB)||500));if(!Array.isArray(d.tags))d.tags=[...BASE_TAGS,...(Array.isArray(d.customTags)?d.customTags:[])];delete d.customTags;d.sync=Object.assign(syncBlank(),d.sync||{});d.sync.versions=Object.assign(syncBlank().versions,d.sync.versions||{});for(const k of ['trades','tombstones','notes','dayNotes','noteTombstones','dayNoteTombstones'])if(!d.sync.versions[k]||typeof d.sync.versions[k]!=='object')d.sync.versions[k]={};if(!Array.isArray(d.sync.outbox))d.sync.outbox=[];if(!Array.isArray(d.sync.imageQueue))d.sync.imageQueue=[];for(const job of d.sync.imageQueue)if(job.state==='working')job.state='queued';for(const op of d.sync.outbox){if(!op?.id)continue;if(op.kind==='deleteNote'&&!op.deletedAt){op.deletedAt=Date.now();d.noteTombstones[op.id]=op.deletedAt;d.sync.versions.noteTombstones[op.id]=op.deletedAt}else if(op.kind==='deleteDayNote'&&!op.deletedAt){op.deletedAt=Date.now();d.dayNoteTombstones[op.id]=op.deletedAt;d.sync.versions.dayNoteTombstones[op.id]=op.deletedAt}}return d};
   const open=()=>dbPromise||(dbPromise=new Promise((resolve,reject)=>{if(!('indexedDB'in window)){reject(Error('IndexedDB unavailable'));return}const req=indexedDB.open(DB_NAME,1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(DB_STORE))req.result.createObjectStore(DB_STORE)};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||Error('Could not open journal storage'))}));
   const put=async d=>{const db=await open();await new Promise((resolve,reject)=>{const tx=db.transaction(DB_STORE,'readwrite');tx.objectStore(DB_STORE).put(d,'state');tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Storage write aborted'))})};
   return{normalize,async load(){try{const db=await open();const stored=await new Promise((resolve,reject)=>{const req=db.transaction(DB_STORE,'readonly').objectStore(DB_STORE).get('state');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)});if(stored){mem=normalize(stored);return mem}
@@ -33,9 +40,21 @@ const Store=(()=>{const KEY='pnl_journal_v1',DB_NAME='pnl-journal',DB_STORE='jou
 })();
 let DB,lastDataSnapshot=null,applyingRemote=false,activeUser=null,cloudServices=null,cloudUnsubscribe=null,authUnsubscribe=null;
 let syncStatus='setup',syncBusy=false,handledUid=null,handlingUid=null,flushTimer=null,flushPromise=null,syncErrorShown=false,deleteCloudInProgress=false;
+let driveAccessToken=null,driveTokenUid=null,driveTokenExpiresAt=0,imageQueuePromise=null,imageWakeTimer=null,imageNetwork={connected:navigator.onLine,connectionType:'unknown'},imageViewer=null,networkListenerRegistered=false;
 const dataSnapshot=d=>{const x={...d};delete x.sync;return JSON.parse(JSON.stringify(x))};
 const sameData=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function noteImageRefs(note){const result={before:null,after:null};for(const slot of ['before','after']){const image=note?.images?.[slot];if(!image)continue;const annotations=serializeAnnotations(image.annotations);result[slot]={driveFileId:image.driveFileId||null,driveThumbId:image.driveThumbId||null,bytes:Number(image.bytes)||0,w:Number(image.w)||0,h:Number(image.h)||0,updatedAt:Number(image.updatedAt)||0,...(image.pending?{pending:true}:{}),...(image.mime?{mime:String(image.mime)}:{}),...(annotations?{annotations}:{})}}return result}
+function publishMergedNote(id,minimum){
+  const note=DB.notes[id],stamp=Math.max(Date.now(),minimum+1,nextVersion('notes',id));
+  note.updatedAt=stamp;DB.sync.versions.notes[id]=stamp;
+  if(localOperationEnabled())queueCloudOperation({key:'note:'+id,kind:'note',id,data:{
+    tags:[...(note.tags||[])],text:note.text||'',images:noteImageRefs(note),updatedAt:stamp
+  }});
+}
 function queueCloudOperation(op){if(!DB.sync.outbox)DB.sync.outbox=[];op.opId=`${Date.now()}-${Math.random().toString(36).slice(2)}`;const i=DB.sync.outbox.findIndex(x=>x.key===op.key);if(i>=0)DB.sync.outbox[i]=op;else DB.sync.outbox.push(op)}
+function queueImageJob(job){DB.sync.imageQueue??=[];const key=job.key||`${job.kind}:${job.ticket}:${job.slot}`;const i=DB.sync.imageQueue.findIndex(x=>x.key===key);const next={...job,key,id:job.id||DB.sync.imageQueue[i]?.id||`${Date.now()}-${Math.random().toString(36).slice(2)}`,attempts:Number(job.attempts)||0,nextAt:Number(job.nextAt)||0,state:'queued'};if(i>=0)DB.sync.imageQueue[i]=next;else DB.sync.imageQueue.push(next);return next}
+function removeImageJob(id){if(!DB?.sync?.imageQueue)return;DB.sync.imageQueue=DB.sync.imageQueue.filter(job=>job.id!==id)}
+function imageJobsFor(ticket){return(DB?.sync?.imageQueue||[]).filter(job=>String(job.ticket)===String(ticket))}
 function nextVersion(type,id){const v=DB.sync.versions[type];let old=typeof v==='object'?(Number(v[id])||0):(Number(v)||0);if(type==='trades')old=Math.max(old,Number(DB.trades[id]?.updatedAt)||0);if(type==='tombstones')old=Math.max(old,Number(DB.tombstones[id])||0);if(type==='notes')old=Math.max(old,Number(DB.notes[id]?.updatedAt)||0,Number(DB.noteTombstones[id])||0);if(type==='dayNotes')old=Math.max(old,Number(DB.sync.versions.dayNotes[id])||0,Number(DB.dayNoteTombstones[id])||0);if(type==='noteTombstones')old=Math.max(old,Number(DB.noteTombstones[id])||0,Number(DB.notes[id]?.updatedAt)||0);if(type==='dayNoteTombstones')old=Math.max(old,Number(DB.dayNoteTombstones[id])||0,Number(DB.sync.versions.dayNotes[id])||0);return Math.max(Date.now(),old+1)}
 function localOperationEnabled(){return !!(DB.sync.ownerUid&&DB.sync.migrationComplete&&!DB.sync.paused)}
 function recordLocalChanges(){
@@ -52,7 +71,7 @@ function recordLocalChanges(){
     for(const id of tombstoneIds){const before=previous.tombstones?.[id],after=current.tombstones?.[id];if(after!==undefined&&after!==before&&!previous.trades?.[id]&&!current.trades?.[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
     for(const id of Object.keys(current.deleted||{})){if(!DB.tombstones[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;if(queue)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
     const noteIds=new Set([...Object.keys(previous.notes||{}),...Object.keys(current.notes||{})]);
-    for(const id of noteIds){const before=previous.notes?.[id],after=current.notes?.[id];if(after&&(!before||!sameData(before,after))){const stamp=nextVersion('notes',id);DB.notes[id].updatedAt=stamp;DB.sync.versions.notes[id]=stamp;delete DB.noteTombstones[id];delete DB.sync.versions.noteTombstones[id];if(queue)queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(DB.notes[id].tags||[])],text:DB.notes[id].text||'',updatedAt:stamp}})}else if(before&&!after){const stamp=nextVersion('noteTombstones',id);DB.noteTombstones[id]=stamp;DB.sync.versions.noteTombstones[id]=stamp;if(queue)queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id,deletedAt:stamp})}}
+    for(const id of noteIds){const before=previous.notes?.[id],after=current.notes?.[id];if(after&&(!before||!sameData(before,after))){const stamp=nextVersion('notes',id);DB.notes[id].updatedAt=stamp;DB.sync.versions.notes[id]=stamp;delete DB.noteTombstones[id];delete DB.sync.versions.noteTombstones[id];if(queue)queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(DB.notes[id].tags||[])],text:DB.notes[id].text||'',images:noteImageRefs(DB.notes[id]),updatedAt:stamp}})}else if(before&&!after){const stamp=nextVersion('noteTombstones',id);DB.noteTombstones[id]=stamp;DB.sync.versions.noteTombstones[id]=stamp;if(queue)queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id,deletedAt:stamp})}}
     const dayKeys=new Set([...Object.keys(previous.dayNotes||{}),...Object.keys(current.dayNotes||{})]);
     for(const id of dayKeys){const before=previous.dayNotes?.[id],after=current.dayNotes?.[id];if(after!==undefined&&after!==before){const stamp=nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;delete DB.dayNoteTombstones[id];delete DB.sync.versions.dayNoteTombstones[id];if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(after||''),updatedAt:stamp}})}else if(before!==undefined&&after===undefined){const stamp=nextVersion('dayNoteTombstones',id);DB.dayNoteTombstones[id]=stamp;DB.sync.versions.dayNoteTombstones[id]=stamp;if(queue)queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id,deletedAt:stamp})}}
     if(!sameData(previous.tags||[],current.tags||[])){const stamp=nextVersion('tags');DB.sync.versions.tags=stamp;if(queue)queueCloudOperation({key:'meta:tags',kind:'tags',id:'tags',data:{list:[...DB.tags],updatedAt:stamp}})}
@@ -60,8 +79,8 @@ function recordLocalChanges(){
   }
   lastDataSnapshot=dataSnapshot(DB);
 }
-const save=()=>{if(!DB)return;recordLocalChanges();const p=Store.save(DB);p.then(()=>{updateSyncStatus();void flushOutbox()});return p};
-function persistRemote(){if(!DB)return Promise.resolve();lastDataSnapshot=dataSnapshot(DB);const p=Store.save(DB);p.then(()=>{updateSyncStatus();render()});return p}
+const save=()=>{if(!DB)return;recordLocalChanges();const p=Store.save(DB);p.then(()=>{updateSyncStatus();void flushOutbox();void flushImageQueue()});return p};
+function persistRemote(){if(!DB)return Promise.resolve();lastDataSnapshot=dataSnapshot(DB);const p=Store.save(DB);p.then(()=>{updateSyncStatus();render();void flushOutbox();void flushImageQueue()});return p}
 
 /* ================= HELPERS ================= */
 const $=s=>document.querySelector(s);
@@ -138,12 +157,32 @@ function applyRemoteChange(change){
       if(removed){const pending=DB.sync.outbox.find(op=>op.key===key);if(pending?.kind!==(note?'deleteNote':'deleteDayNote')&&map[recordId]){delete map[recordId];delete DB.sync.versions[version][recordId];changed=true}}
       else{const stamp=Number(data?.deletedAt)||0,pending=DB.sync.outbox.find(op=>op.key===key),local=Math.max(localTimestamp(localKind,recordId),localTimestamp(version,recordId),pending?pendingOperationStamp(pending):0);if(stamp>local){delete records[recordId];map[recordId]=stamp;DB.sync.versions[version][recordId]=stamp;clearSupersededOperation(key,stamp);changed=true}}
     }else if(removed){const pending=pendingTradeOperation(id);if(pending?.kind!=='deleteTrade'){if(DB.tombstones[id]){delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];changed=true}}}
-    else{const stamp=Number(data?.deletedAt)||0,pending=pendingTradeOperation(id),localCsvImport=!!DB.trades[id]?.csvImported,localTomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),localTrade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),pendingRestoreWins=pending?.kind==='restoreTrade'&&pendingOperationStamp(pending)>stamp;if(stamp>localTomb&&(localCsvImport||stamp>=localTrade)&&!pendingRestoreWins){if(DB.trades[id])DB.deleted[id]=DB.trades[id];delete DB.trades[id];DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;const i=DB.sync.outbox.findIndex(op=>op.key===`trade:${id}`);if(i>=0)DB.sync.outbox.splice(i,1);changed=true}}
+    else{const stamp=Number(data?.deletedAt)||0,pending=pendingTradeOperation(id),localCsvImport=!!DB.trades[id]?.csvImported,localTomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),localTrade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),pendingRestoreWins=pending?.kind==='restoreTrade'&&pendingOperationStamp(pending)>stamp;if(stamp>localTomb&&(localCsvImport||stamp>=localTrade)&&!pendingRestoreWins){if(DB.trades[id])DB.deleted[id]=DB.trades[id];delete DB.trades[id];DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;const i=DB.sync.outbox.findIndex(op=>op.key===`trade:${id}`);if(i>=0)DB.sync.outbox.splice(i,1);scheduleTradeImageDeletes(id,stamp+600000);changed=true}}
   }else if(removed){return false}
   else if(kind==='trades'){
     const stamp=Number(data?.updatedAt)||0,pending=pendingTradeOperation(id),tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id),pending?.kind==='deleteTrade'?pendingOperationStamp(pending):0),trade=Math.max(localTimestamp('trades',id),pending&&pending.kind!=='deleteTrade'?pendingOperationStamp(pending):0),csvBlockedByTombstone=!!data?.csvImported&&tomb>0&&!data?.restoredFromTombstone;if(stamp>tomb&&stamp>trade&&!csvBlockedByTombstone){DB.trades[id]={...data,ticket:id};delete DB.deleted[id];delete DB.tombstones[id];delete DB.sync.versions.tombstones[id];DB.sync.versions.trades[id]=stamp;clearSupersededOperation(`trade:${id}`,stamp);changed=true}
   }else if(kind==='notes'){
-    const stamp=Number(data?.updatedAt)||0,pending=DB.sync.outbox.find(op=>op.key===`note:${id}`),tomb=Math.max(localTimestamp('noteTombstones',id),pending?.kind==='deleteNote'?pendingOperationStamp(pending):0);if(stamp>Math.max(localTimestamp('notes',id),tomb)){DB.notes[id]={tags:Array.isArray(data.tags)?data.tags:[],text:String(data.text||''),updatedAt:stamp};delete DB.noteTombstones[id];delete DB.sync.versions.noteTombstones[id];DB.sync.versions.notes[id]=stamp;clearSupersededOperation(`note:${id}`,stamp);changed=true}
+    const stamp=Number(data?.updatedAt)||0,pending=DB.sync.outbox.find(op=>op.key==='note:'+id);
+    const tomb=Math.max(localTimestamp('noteTombstones',id),pending?.kind==='deleteNote'?pendingOperationStamp(pending):0);
+    const localStamp=localTimestamp('notes',id),old=DB.notes[id];
+    if(stamp>tomb&&(stamp>localStamp||old&&data?.images)){
+      const preferRemote=stamp>localStamp,remoteImages=data?.images,images={};
+      for(const slot of ['before','after']){
+        const local=old?.images?.[slot]||null,remote=remoteImages?.[slot]||null;
+        images[slot]=remoteImages?mergeSlotAnnotations(local,remote,preferRemote):local;
+      }
+      if(preferRemote){
+        DB.notes[id]={tags:Array.isArray(data.tags)?data.tags:[],text:String(data.text||''),images,updatedAt:stamp};
+        delete DB.noteTombstones[id];delete DB.sync.versions.noteTombstones[id];
+        DB.sync.versions.notes[id]=stamp;clearSupersededOperation('note:'+id,stamp);changed=true;
+        const localAnnotationWon=remoteImages&&['before','after'].some(s=>
+          !sameData(cleanAnnotations(images[s]?.annotations),cleanAnnotations(remoteImages[s]?.annotations)));
+        if(localAnnotationWon)publishMergedNote(id,stamp);
+      }else if(old&&!sameData(old.images||{},images)){
+        old.images=images;publishMergedNote(id,Math.max(stamp,localStamp));changed=true;
+      }
+      if(changed){queueRemoteImageThumbs(id,DB.notes[id]);if(DB.deleted[id])scheduleTradeImageDeletes(id,Date.now()+600000)}
+    }
   }else if(kind==='dayNotes'){
     const stamp=Number(data?.updatedAt)||0,pending=DB.sync.outbox.find(op=>op.key===`dayNote:${id}`),tomb=Math.max(localTimestamp('dayNoteTombstones',id),pending?.kind==='deleteDayNote'?pendingOperationStamp(pending):0);if(stamp>Math.max(localTimestamp('dayNotes',id),tomb)){DB.dayNotes[id]=String(data.text||'');delete DB.dayNoteTombstones[id];delete DB.sync.versions.dayNoteTombstones[id];DB.sync.versions.dayNotes[id]=stamp;clearSupersededOperation(`dayNote:${id}`,stamp);changed=true}
   }else if(kind==='tags'){
@@ -170,7 +209,7 @@ function enqueueMigrationRecords(remote){
   }
   for(const [id,trade] of Object.entries(DB.deleted)){const tomb=Math.max(Number(DB.tombstones[id])||0,localTimestamp('tombstones',id)),cloudT=Number(remoteMap.tombstones.get(id)?.deletedAt)||0,cloudTrade=Number(remoteMap.trades.get(id)?.updatedAt)||0;if(tomb>cloudT&&tomb>=cloudTrade){const stamp=tomb||nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:stamp})}}
   for(const [id,tomb] of Object.entries(DB.tombstones)){const cloudT=Number(remoteMap.tombstones.get(id)?.deletedAt)||0,cloudTrade=Number(remoteMap.trades.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudTrade)queueCloudOperation({key:`trade:${id}`,kind:'deleteTrade',id,deletedAt:Number(tomb)})}
-  for(const [id,note] of Object.entries(DB.notes)){const local=localTimestamp('notes',id),cloud=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(!remoteMap.notes.has(id)||local>cloud){const stamp=local||nextVersion('notes',id);note.updatedAt=stamp;DB.sync.versions.notes[id]=stamp;queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(note.tags||[])],text:note.text||'',updatedAt:stamp}})}}
+  for(const [id,note] of Object.entries(DB.notes)){const local=localTimestamp('notes',id),cloud=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(!remoteMap.notes.has(id)||local>cloud){const stamp=local||nextVersion('notes',id);note.updatedAt=stamp;DB.sync.versions.notes[id]=stamp;queueCloudOperation({key:`note:${id}`,kind:'note',id,data:{tags:[...(note.tags||[])],text:note.text||'',images:noteImageRefs(note),updatedAt:stamp}})}}
   for(const [id,text] of Object.entries(DB.dayNotes)){const local=localTimestamp('dayNotes',id),cloud=Number(remoteMap.dayNotes.get(id)?.updatedAt)||0;if(!remoteMap.dayNotes.has(id)||local>cloud){const stamp=local||nextVersion('dayNotes',id);DB.sync.versions.dayNotes[id]=stamp;queueCloudOperation({key:`dayNote:${id}`,kind:'dayNote',id,data:{text:String(text||''),updatedAt:stamp}})}}
   for(const [id,tomb] of Object.entries(DB.noteTombstones)){const cloudT=Number(remoteMap.tombstones.get(`note:${id}`)?.deletedAt)||0,cloudNote=Number(remoteMap.notes.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudNote)queueCloudOperation({key:`note:${id}`,kind:'deleteNote',id,deletedAt:Number(tomb)})}
   for(const [id,tomb] of Object.entries(DB.dayNoteTombstones)){const cloudT=Number(remoteMap.tombstones.get(`dayNote:${id}`)?.deletedAt)||0,cloudNote=Number(remoteMap.dayNotes.get(id)?.updatedAt)||0;if(Number(tomb)>cloudT&&Number(tomb)>=cloudNote)queueCloudOperation({key:`dayNote:${id}`,kind:'deleteDayNote',id,deletedAt:Number(tomb)})}
@@ -185,7 +224,7 @@ async function initialCloudMerge(){
   try{
     for(const id of Object.keys(DB.deleted)){if(!DB.tombstones[id]){const stamp=nextVersion('tombstones',id);DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp}}
     const remote=await fetchUserChanges(cloudServices.db,activeUser.uid,Number(DB.sync.lastSyncAt)||0);
-    applyRemoteSet(remote);enqueueMigrationRecords(remote);
+    applyRemoteSet(remote);enqueueMigrationRecords(remote);await queueAllRemoteImageThumbs();
     DB.sync.ownerUid=activeUser.uid;DB.sync.mode='cloud';DB.sync.migrationComplete=true;DB.sync.paused=false;DB.sync.lastSyncAt=remoteHighwater(remote);DB.sync.lastSyncedAt=Date.now();
     syncBusy=false;await persistRemote();startCloudListeners();await flushOutbox();syncErrorShown=false;
   }catch(error){syncBusy=false;await Store.save(DB);setStatusError(error)}
@@ -193,10 +232,10 @@ async function initialCloudMerge(){
 async function handleAuthUser(user){
   if(handlingUid===user?.uid)return;handlingUid=user?.uid||'signed-out';
   try{
-    if(!user){activeUser=null;stopCloudListeners();if(DB?.sync?.mode==='cloud')DB.sync.mode='local';setSyncStatus();if(DB?.sync)await Store.save(DB);if(DB?.sync?.mode==='welcome')showWelcome();else showMain();return}
-    if(DB.sync.ownerUid&&DB.sync.ownerUid!==user.uid){const choice=await askChoice({title:'Switch Google account?',msg:'This device has local journal data linked to a different Google account. Clear the local copy to continue? The other account’s cloud copy will remain available when you sign back in.',choices:[{value:'cancel',label:'Cancel'},{value:'switch',label:'Clear & switch',class:'dn'}]});if(choice!=='switch'){await signOutEverywhere();return}stopCloudListeners();const clean=Store.normalize({});Object.assign(DB,{trades:clean.trades,notes:clean.notes,dayNotes:clean.dayNotes,deleted:clean.deleted,tombstones:clean.tombstones,noteTombstones:clean.noteTombstones,dayNoteTombstones:clean.dayNoteTombstones,tags:clean.tags,settings:clean.settings,sync:clean.sync});DB.sync.ownerUid=user.uid;DB.sync.mode='cloud';lastDataSnapshot=dataSnapshot(DB);await Store.save(DB)}
+    if(!user){activeUser=null;driveAccessToken=null;driveTokenUid=null;driveTokenExpiresAt=0;stopCloudListeners();if(DB?.sync?.mode==='cloud')DB.sync.mode='local';setSyncStatus();if(DB?.sync)await Store.save(DB);if(DB?.sync?.mode==='welcome')showWelcome();else showMain();return}
+    if(DB.sync.ownerUid&&DB.sync.ownerUid!==user.uid){const choice=await askChoice({title:'Switch Google account?',msg:'This device has local journal data linked to a different Google account. Clear the local copy and its screenshots to continue? The other account’s cloud copy will remain available when you sign back in.',choices:[{value:'cancel',label:'Cancel'},{value:'switch',label:'Clear & switch',class:'dn'}]});if(choice!=='switch'){await signOutEverywhere();return}driveAccessToken=null;driveTokenUid=null;driveTokenExpiresAt=0;stopCloudListeners();await ImageStore.removeAll();const clean=Store.normalize({});Object.assign(DB,{trades:clean.trades,notes:clean.notes,dayNotes:clean.dayNotes,deleted:clean.deleted,tombstones:clean.tombstones,noteTombstones:clean.noteTombstones,dayNoteTombstones:clean.dayNoteTombstones,tags:clean.tags,settings:clean.settings,sync:clean.sync});DB.sync.ownerUid=user.uid;DB.sync.mode='cloud';lastDataSnapshot=dataSnapshot(DB);await Store.save(DB)}
     activeUser=user;DB.sync.ownerUid=user.uid;DB.sync.ownerName=user.displayName||DB.sync.ownerName;DB.sync.ownerEmail=user.email||DB.sync.ownerEmail;DB.sync.ownerPhoto=user.photoURL||DB.sync.ownerPhoto;DB.sync.mode='cloud';DB.sync.paused=false;showMain();
-    if(!DB.sync.migrationComplete)await initialCloudMerge();else{startCloudListeners();void syncNow()}
+    if(!DB.sync.migrationComplete)await initialCloudMerge();else{startCloudListeners();void queueAllRemoteImageThumbs();void syncNow()}
   }finally{handlingUid=null;updateSyncStatus();if(SH.stack.length)drawSheet()}
 }
 async function initializeCloud(){
@@ -207,6 +246,113 @@ async function startGoogleSignIn(){
   if(!hasFirebaseConfig()){toast('Firebase setup is not complete yet');return}
   try{await signInWithGoogle()}catch(error){if(error?.code==='SIGN_IN_CANCELED'||error?.code==='auth/popup-closed-by-user')return;setStatusError(error);toast('Google sign-in failed. Check Firebase setup and try again.')}
 }
+function ensureTradeNote(ticket){return(DB.notes[ticket]??={tags:[],text:'',images:{before:null,after:null}})}
+function queueRemoteImageThumbs(ticket,note){for(const slot of ['before','after']){const image=note?.images?.[slot];if(image?.driveThumbId)queueImageJob({kind:'downloadThumb',key:`thumb:${ticket}:${slot}:${image.driveThumbId}`,ticket:String(ticket),slot,fileId:image.driveThumbId,mime:image.mime||'image/webp',uid:activeUser?.uid})}}
+async function queueAllRemoteImageThumbs(){for(const [ticket,note] of Object.entries(DB?.notes||{}))queueRemoteImageThumbs(ticket,note);await Store.save(DB);void flushImageQueue()}
+function scheduleTradeImageDeletes(ticket,notBefore=Date.now()+600000){
+  const note=DB.notes[ticket];if(!note?.images)return;
+  for(const slot of ['before','after']){const image=note.images[slot];if(!image)continue;
+    DB.sync.imageQueue=DB.sync.imageQueue.filter(job=>!(String(job.ticket)===String(ticket)&&job.slot===slot&&job.kind==='upload'));
+    queueImageJob({kind:'delete',key:`trade-delete:${ticket}:${slot}:${image.updatedAt||0}`,ticket:String(ticket),slot,slotImage:{...image},fileIds:[image.driveFileId,image.driveThumbId].filter(Boolean),notBefore,clearLocal:true,clearRef:true,uid:activeUser?.uid});
+  }
+}
+async function restoreTradeImages(ticket){
+  const jobs=imageJobsFor(ticket).filter(job=>job.kind==='delete'&&!job.driveDeleted);
+  for(const job of jobs){const note=ensureTradeNote(ticket);if(!note.images[ job.slot ])note.images[job.slot]=job.slotImage||null;removeImageJob(job.id);const image=note.images[job.slot];
+    if(image?.pending&&!image.driveFileId)queueImageJob({kind:'upload',key:`upload:${ticket}:${job.slot}`,ticket:String(ticket),slot:job.slot,updatedAt:image.updatedAt,uid:activeUser?.uid});
+    else if(image?.driveThumbId&&!await ImageStore.has(ticket,job.slot,'thumb'))queueImageJob({kind:'downloadThumb',key:`thumb:${ticket}:${job.slot}:${image.driveThumbId}`,ticket:String(ticket),slot:job.slot,fileId:image.driveThumbId,mime:image.mime||'image/webp',uid:activeUser?.uid});
+  }
+}
+async function authorizeImageDrive(){
+  if(!activeUser){toast('Sign in to sync screenshots to Google Drive');return}
+  try{
+    const result=await requestDriveAuthorization(activeUser.uid);
+    if(!activeUser||result.user.uid!==activeUser.uid)throw new Error('Choose the same Google account used for this journal.');
+    await listAppDataFiles(result.accessToken);
+    driveAccessToken=result.accessToken;driveTokenUid=activeUser.uid;driveTokenExpiresAt=Date.now()+50*60*1000;
+    DB.sync.driveScopeGranted=true;DB.sync.driveScopeDenied=false;
+    for(const job of DB.sync.imageQueue)if(!job.uid)job.uid=activeUser.uid;
+    await Store.save(DB);drawSheet();toast('Google Drive image sync enabled');void flushImageQueue();
+  }catch(error){
+    DB.sync.driveScopeDenied=true;driveAccessToken=null;driveTokenUid=null;await Store.save(DB);drawSheet();
+    if(error?.code==='SIGN_IN_CANCELED'||error?.code==='auth/popup-closed-by-user')toast('Images are not synced. You can keep them on this device.');
+    else{console.warn('Drive authorization was not granted',error);toast('Images are not synced. Check Drive access in Settings.')}
+  }
+}
+async function refreshImageNetwork(){
+  try{imageNetwork=await Network.getStatus()}catch(_){imageNetwork={connected:navigator.onLine,connectionType:'unknown'}}
+  if(!navigator.onLine)imageNetwork.connected=false;
+  return imageNetwork;
+}
+function imageRetryDelay(job){const exp=Math.min(10,Math.max(0,Number(job.attempts)||0));return Math.min(3600000,1000*2**exp)*(0.8+Math.random()*0.4)}
+function scheduleImageWake(){
+  if(imageWakeTimer)clearTimeout(imageWakeTimer);imageWakeTimer=null;
+  const now=Date.now(),future=(DB?.sync?.imageQueue||[]).flatMap(job=>[Number(job.notBefore)||0,Number(job.nextAt)||0]).filter(time=>time>now);
+  if(future.length)imageWakeTimer=setTimeout(()=>{imageWakeTimer=null;void flushImageQueue()},Math.min(2147483647,Math.max(100,Math.min(...future)-now)));
+}
+async function flushImageQueue(){
+  if(imageQueuePromise)return imageQueuePromise;
+  if(!DB||!Array.isArray(DB.sync.imageQueue))return;
+  imageQueuePromise=(async()=>{
+    const now=Date.now();let notesChanged=false;
+    for(const job of [...DB.sync.imageQueue].filter(item=>item.kind==='delete'&&Number(item.notBefore)<=now)){
+      const image=DB.notes[job.ticket]?.images?.[job.slot],sameVersion=!image||Number(image.updatedAt)===Number(job.slotImage?.updatedAt);
+      if(!job.localRemoved){if(job.clearLocal&&sameVersion)await ImageStore.remove(job.ticket,job.slot);job.localRemoved=true}
+      if(job.clearRef&&!job.clearRefDone){if(image&&sameVersion){DB.notes[job.ticket].images[job.slot]=null;notesChanged=true}job.clearRefDone=true}
+      if(!(job.fileIds||[]).length&&job.localRemoved&&(!job.clearRef||job.clearRefDone))removeImageJob(job.id);
+    }
+    if(notesChanged)await save();else await Store.save(DB);
+    const network=await refreshImageNetwork();
+    if(!navigator.onLine||!network.connected)return;
+    if(DB.settings.imageSyncWifiOnly&&network.connectionType!=='wifi')return;
+    if(!activeUser||activeUser.uid!==DB.sync.ownerUid||!DB.sync.migrationComplete)return;
+    if(!driveAccessToken||driveTokenUid!==activeUser.uid||driveTokenExpiresAt<Date.now())return;
+    for(;;){
+      const job=DB.sync.imageQueue.find(item=>Number(item.nextAt||0)<=Date.now()&&Number(item.notBefore||0)<=Date.now()&&(!item.uid||item.uid===activeUser.uid));
+      if(!job)break;
+      if(job.kind==='delete'&&Number(job.notBefore)>Date.now())break;
+      job.state='working';await Store.save(DB);if(SH.stack[SH.stack.length-1]?.key===job.ticket)drawSheet();
+      try{
+        if(job.kind==='upload'){
+          const image=DB.notes[job.ticket]?.images?.[job.slot];
+          if(!image||Number(image.updatedAt)!==Number(job.updatedAt)||!DB.trades[job.ticket]){removeImageJob(job.id);await Store.save(DB);continue}
+          const full=await ImageStore.getBlob(job.ticket,job.slot,'full'),thumb=await ImageStore.getBlob(job.ticket,job.slot,'thumb');
+          if(!full||!thumb)throw new Error('Local screenshot files are missing. Replace this screenshot to retry.');
+          const ids=await uploadScreenshot(driveAccessToken,job.ticket,job.slot,full,thumb);
+          const current=DB.notes[job.ticket]?.images?.[job.slot];
+          if(!DB.trades[job.ticket]||!current||Number(current.updatedAt)!==Number(job.updatedAt)){
+            queueImageJob({kind:'delete',key:`orphan:${job.ticket}:${job.slot}:${Date.now()}`,ticket:job.ticket,slot:job.slot,fileIds:[ids.driveFileId,ids.driveThumbId],notBefore:Date.now(),clearLocal:false,clearRef:false,uid:activeUser.uid});
+          }else{
+            current.driveFileId=ids.driveFileId;current.driveThumbId=ids.driveThumbId;current.pending=false;await ImageStore.markUploaded(job.ticket,job.slot);
+          }
+          removeImageJob(job.id);await save();
+        }else if(job.kind==='downloadThumb'||job.kind==='downloadFull'){
+          const image=DB.notes[job.ticket]?.images?.[job.slot],fileId=job.kind==='downloadThumb'?image?.driveThumbId:image?.driveFileId;
+          if(!image||fileId!==job.fileId){removeImageJob(job.id);await Store.save(DB);continue}
+          const kind=job.kind==='downloadThumb'?'thumb':'full';
+          if(await ImageStore.hasVersion(job.ticket,job.slot,kind,image.updatedAt)){removeImageJob(job.id);await Store.save(DB);continue}
+          const blob=await downloadDriveFile(driveAccessToken,job.fileId,job.mime||image.mime||'image/webp');
+          await ImageStore.putDownloaded(job.ticket,job.slot,kind,blob,{updatedAt:image.updatedAt});
+          if(kind==='full')await ImageStore.evictCache((Number(DB.settings.imageCacheLimitMB)||500)*1024*1024);
+          removeImageJob(job.id);await Store.save(DB);if(imageViewer?.ticket===job.ticket)drawImageViewer();drawSheet();void hydrateScreenshotSlots(job.ticket);
+        }else if(job.kind==='delete'){
+          await deleteDriveFiles(driveAccessToken,job.fileIds||[]);job.driveDeleted=true;removeImageJob(job.id);await Store.save(DB);
+        }else{removeImageJob(job.id);await Store.save(DB)}
+      }catch(error){
+        job.attempts=(Number(job.attempts)||0)+1;job.nextAt=Date.now()+imageRetryDelay(job);job.state='error';job.error=String(error?.message||'Image sync failed');
+        if(error?.status===401){driveAccessToken=null;driveTokenUid=null;driveTokenExpiresAt=0}
+        await Store.save(DB);if(SH.stack[SH.stack.length-1]?.key===job.ticket)drawSheet();console.warn('Screenshot sync queued for retry',error);break;
+      }
+    }
+    updateImageSettingsView();
+  })().finally(()=>{imageQueuePromise=null;scheduleImageWake()});
+  return imageQueuePromise;
+}
+async function startImageNetworkMonitor(){
+  await refreshImageNetwork();
+  if(!networkListenerRegistered){networkListenerRegistered=true;Network.addListener('networkStatusChange',status=>{imageNetwork=status;void flushImageQueue()}).catch(()=>{networkListenerRegistered=false})}
+  if(DB?.sync?.imageQueue?.length)void flushImageQueue();
+}
 async function flushOutbox(){
   if(flushPromise)return flushPromise;
   if(!DB||!activeUser||!cloudServices||activeUser.uid!==DB.sync.ownerUid||!DB.sync.migrationComplete||DB.sync.paused){updateSyncStatus();return}
@@ -214,7 +360,7 @@ async function flushOutbox(){
   flushPromise=(async()=>{syncBusy=true;updateSyncStatus();try{
     while(DB.sync.outbox.length&&activeUser&&activeUser.uid===DB.sync.ownerUid&&!DB.sync.paused){const op=DB.sync.outbox[0];await commitSyncOperation(cloudServices.db,activeUser.uid,op);if(DB.sync.outbox[0]?.opId===op.opId)DB.sync.outbox.shift();await Store.save(DB)}
     DB.sync.lastSyncedAt=Date.now();syncBusy=false;syncErrorShown=false;await Store.save(DB);setSyncStatus('synced');
-  }catch(error){syncBusy=false;setStatusError(error);if(flushTimer)clearTimeout(flushTimer);flushTimer=setTimeout(()=>{flushTimer=null;flushPromise=null;void flushOutbox()},5000)}finally{if(syncBusy)syncBusy=false;flushPromise=null;updateSyncStatus()}})();return flushPromise
+  }catch(error){syncBusy=false;setStatusError(error);if(flushTimer)clearTimeout(flushTimer);flushTimer=setTimeout(()=>{flushTimer=null;flushPromise=null;void flushOutbox()},5000)}finally{if(syncBusy)syncBusy=false;flushPromise=null;updateSyncStatus();void flushImageQueue()}})();return flushPromise
 }
 async function syncNow(){
   if(!activeUser||!cloudServices){toast('Sign in with Google to sync this journal');return}
@@ -228,8 +374,9 @@ async function syncNow(){
 async function signOutAccount(){
   const choice=await askChoice({title:'Sign out?',msg:'Keep the journal on this device, or clear the local copy? Pending changes stay local if you keep it.',choices:[{value:'cancel',label:'Cancel'},{value:'keep',label:'Keep local'},{value:'clear',label:'Clear local',class:'dn'}]});
   if(!choice||choice==='cancel')return;
-  if(choice==='clear'){const fresh=Store.normalize({});fresh.sync.mode='local';Object.assign(DB,{trades:fresh.trades,notes:fresh.notes,dayNotes:fresh.dayNotes,deleted:fresh.deleted,tombstones:fresh.tombstones,noteTombstones:fresh.noteTombstones,dayNoteTombstones:fresh.dayNoteTombstones,tags:fresh.tags,settings:fresh.settings,sync:fresh.sync});lastDataSnapshot=dataSnapshot(DB)}
+  if(choice==='clear'){const fresh=Store.normalize({});fresh.sync.mode='local';await ImageStore.removeAll();Object.assign(DB,{trades:fresh.trades,notes:fresh.notes,dayNotes:fresh.dayNotes,deleted:fresh.deleted,tombstones:fresh.tombstones,noteTombstones:fresh.noteTombstones,dayNoteTombstones:fresh.dayNoteTombstones,tags:fresh.tags,settings:fresh.settings,sync:fresh.sync});lastDataSnapshot=dataSnapshot(DB)}
   else DB.sync.mode='local';
+  driveAccessToken=null;driveTokenUid=null;driveTokenExpiresAt=0;
   activeUser=null;stopCloudListeners();await Store.save(DB);try{await signOutEverywhere()}catch(error){console.warn('Firebase sign-out error',error)}showMain();updateSyncStatus();if(SH.stack.length)drawSheet();toast(choice==='keep'?'Signed out. Local journal kept.':'Signed out. Local journal cleared.');
 }
 async function deleteCloudData(){
@@ -239,8 +386,8 @@ async function deleteCloudData(){
   try{await deleteAllUserCloudData(cloudServices.db,activeUser.uid);DB.sync.outbox=[];DB.sync.lastSyncAt=remoteHighwater({});DB.sync.lastSyncedAt=Date.now();DB.sync.migrationComplete=true;await Store.save(DB);startCloudListeners();toast('Cloud data deleted. Local journal kept.')}
   catch(error){setStatusError(error)}finally{deleteCloudInProgress=false;updateSyncStatus()}
 }
-window.addEventListener('online',()=>{syncErrorShown=false;if(activeUser){if(!DB.sync.migrationComplete)void initialCloudMerge();else void syncNow()}else updateSyncStatus()});
-window.addEventListener('offline',()=>{setSyncStatus('offline')});
+window.addEventListener('online',()=>{syncErrorShown=false;void refreshImageNetwork().then(()=>flushImageQueue());if(activeUser){if(!DB.sync.migrationComplete)void initialCloudMerge();else void syncNow()}else updateSyncStatus()});
+window.addEventListener('offline',()=>{imageNetwork={connected:false,connectionType:'none'};setSyncStatus('offline')});
 
 /* ================= CSV IMPORT ================= */
 function parseCSV(text){text=text.replace(/^\uFEFF/,'');const rows=[];let row=[],f='',q=false;
@@ -321,17 +468,19 @@ function rowList(key,entries,sel){const mx=Math.max(1,...entries.map(e=>Math.abs
 const SH={stack:[]};
 function pushSheet(fn,key){SH.stack.push({fn,key});drawSheet(true)}
 function drawSheet(anim){const top=SH.stack[SH.stack.length-1];if(!top)return;const el=$('#sheet');const st=el.scrollTop;$('#ov').classList.add('show');
-  if(anim){el.style.animation='none';void el.offsetWidth;el.style.animation=''}el.innerHTML=top.fn();el.scrollTop=anim?0:st}
+  if(anim){el.style.animation='none';void el.offsetWidth;el.style.animation=''}el.innerHTML=top.fn();el.scrollTop=anim?0:st;
+  void hydrateScreenshotSlots();if(top.key==='settings')void updateImageSettingsView()}
 function popSheet(){SH.stack.pop();if(SH.stack.length)drawSheet();else closeAll()}
 function closeAll(){SH.stack=[];$('#ov').classList.remove('show');render()}
 const head=(title,done=true)=>`<div class="grab"></div><div class="sh"><div>${SH.stack.length>1?`<button class="lnk" data-back>${ic('cl',20)}Back</button>`:''}</div><div class="st">${esc(title)}</div><div class="sr">${done?'<button class="lnk b" data-close>Done</button>':''}</div></div>`;
 
 /* ---- trade row / day / trade detail ---- */
-function tradeRow(t,selMode){const n=net(t),g=tagsOf(t),nt=DB.notes[t.ticket]?.text;
+const cameraIcon=(size=14)=>`<svg class="ic camera-mark" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></svg>`;
+function tradeRow(t,selMode){const n=net(t),g=tagsOf(t),nt=DB.notes[t.ticket]?.text,images=DB.notes[t.ticket]?.images,shotSlot=images?.before?'before':images?.after?'after':null;
   return`<div class="trow" data-open="${t.ticket}">${selMode?`<div class="chk ${VIEW.sel.has(t.ticket)?'on':''}">${VIEW.sel.has(t.ticket)?ic('check',14):''}</div>`:''}
   <div class="tic ${n>0?'up':n<0?'dn':'z'}">${ic(t.type==='sell'?'sell':'buy',19)}</div>
   <div class="mid"><div><b>${esc(t.symbol)}</b> <span class="side ${t.type}">${esc(t.type.toUpperCase())}</span> <span class="mut">${t.lots}</span></div>
-  <div class="s2"><span>${hhmm(t.close)}</span><span>·</span><span>${dur(t)}</span><span>·</span><span>${esc(crl(t.reason))}</span>${net(t)<0&&!hasNote(t)?'<span class="rvdot"></span>':''}${g.slice(0,2).map(x=>`<span class="pill">${esc(x)}</span>`).join('')}${g.length>2?`<span class="pill">+${g.length-2}</span>`:''}${nt?ic('note',12):''}</div></div>
+  <div class="s2"><span>${hhmm(t.close)}</span><span>·</span><span>${dur(t)}</span><span>·</span><span>${esc(crl(t.reason))}</span>${net(t)<0&&!hasNote(t)?'<span class="rvdot"></span>':''}${g.slice(0,2).map(x=>`<span class="pill">${esc(x)}</span>`).join('')}${g.length>2?`<span class="pill">+${g.length-2}</span>`:''}${nt?ic('note',12):''}${shotSlot?`<button class="row-shot" data-image-open="${esc(t.ticket)}" data-slot="${shotSlot}" aria-label="Open trade screenshot"><img data-shot-thumb data-ticket="${esc(t.ticket)}" data-slot="${shotSlot}" alt="" hidden>${cameraIcon(12)}</button>`:''}</div></div>
   <div class="amt ${cls(n)}">${money(n)}</div></div>`}
 
 function daySheet(key){const ts=ALL().filter(t=>dayKey(t)===key&&match(t)).sort(byClose),S=stats(ts);
@@ -341,6 +490,9 @@ function daySheet(key){const ts=ALL().filter(t=>dayKey(t)===key&&match(t)).sort(
   <div class="gh">Trades</div>${ts.length?`<div class="card list">${ts.map(t=>tradeRow(t)).join('')}</div>`:'<div class="card empty">No trades on this day</div>'}
   <button class="btn" data-add="${key}">${ic('plus',18)}Add trade manually</button>`}
 
+function screenshotSlot(ticket,slot){const image=DB.notes[ticket]?.images?.[slot],job=imageJobsFor(ticket).find(item=>item.slot===slot&&item.kind==='upload'),label=slot==='before'?'Before':'After';
+  const badge=job?.state==='working'?'<span class="shot-state uploading"><i></i>Uploading</span>':job?.state==='error'?`<button class="shot-state error" data-image-retry="${esc(ticket)}" data-slot="${slot}">⚠ Retry</button>`:image?.pending?'<span class="shot-state pending">◷ Pending</span>':'';
+  return`<div class="shot-slot ${image?'filled':'empty'}" ${image?`data-image-open="${esc(ticket)}" data-slot="${slot}"`:`data-image-add="${esc(ticket)}" data-slot="${slot}"`} role="button" tabindex="0" aria-label="${label} screenshot">${image?`<img data-shot-thumb data-ticket="${esc(ticket)}" data-slot="${slot}" alt="${label} screenshot" hidden><div class="shot-placeholder">${image.driveThumbId?'Loading preview…':image.pending?'Waiting to sync…':'Preview is not stored here'}</div>`:`<span class="shot-plus">${ic('plus',22)}</span>`}<span class="shot-label">${label}</span>${badge}</div>`}
 function tradeSheet(id){const t=DB.trades[id];if(!t)return head('Trade')+'<div class="empty">Trade not found</div>';const n=net(t),nt=DB.notes[id]||{tags:[],text:''};
   const row=(l,v)=>`<div class="li"><span>${l}</span><span class="sp"></span><span class="v">${v}</span></div>`;
   return head(t.symbol)+`<div class="hero2"><div class="big ${cls(n)}">${money(n)}</div>
@@ -348,6 +500,7 @@ function tradeSheet(id){const t=DB.trades[id];if(!t)return head('Trade')+'<div c
   <div class="gh">${n<0?'Why did I lose this?':'Reason / tags'}</div>
   <div class="card"><div class="chips" data-tags="${id}">${DB.tags.map(g=>`<span class="chip ${nt.tags?.includes(g)?'on':''}" data-tag="${esc(g)}">${esc(g)}</span>`).join('')}<span class="chip" data-newtag="${id}" style="color:var(--tint)">+ New</span></div>
   <div style="height:12px"></div><textarea data-note="${id}" placeholder="${n<0?'What happened? What will you do differently next time?':'Notes about this trade…'}">${esc(nt.text||'')}</textarea></div>
+  <div class="gh">Screenshots</div><div class="card screenshot-card"><div class="screenshot-grid">${screenshotSlot(id,'before')}${screenshotSlot(id,'after')}</div></div>
   <div class="gh">Details</div><div class="card list">${row('Entry',px(t.op))}${row('Exit',px(t.cp))}${row('Stop loss',px(t.sl))}${row('Take profit',px(t.tp))}${row('Profit',money(t.profit))}${row('Commission',t.comm)}${row('Swap',t.swap)}${row('Duration',dur(t))}${row('Closed by',esc(crl(t.reason)))}${row('Ticket',esc(t.ticket)+(t.manual?' · manual':t.edited?' · edited':''))}</div>
   <button class="btn" data-edit="${id}">${ic('pen',18)}Edit trade</button><button class="btn dn" data-del="${id}">${ic('trash',18)}Delete trade</button>`}
 const timeFmt=iso=>{const d=shift(iso).toISOString();return d.slice(5,10)+' '+d.slice(11,16)};
@@ -373,10 +526,11 @@ function saveEdit(id){const v=i=>$('#'+i).value.trim(),n=i=>{const x=parseFloat(
 /* ---- delete with undo (tombstones stop re-import from resurrecting) ---- */
 async function delTrades(ids,fromSheetId){
   if(!await ask({title:ids.length>1?`Delete ${ids.length} trades?`:'Delete this trade?',msg:'They stay deleted even if you import the CSV again. You can undo right after.',ok:'Delete',danger:true}))return;
-  ids.forEach(i=>{if(DB.trades[i]){DB.deleted[i]=DB.trades[i];delete DB.trades[i]}});save();
+  ids.forEach(i=>{if(DB.trades[i]){scheduleTradeImageDeletes(i,Date.now()+600000);DB.deleted[i]=DB.trades[i];delete DB.trades[i]}});save();
   while(SH.stack.length&&ids.includes(SH.stack[SH.stack.length-1].key))SH.stack.pop();
   VIEW.sel.clear();VIEW.selMode=false;if(SH.stack.length)drawSheet();else $('#ov').classList.remove('show');render();
-  toast(ids.length>1?`${ids.length} trades deleted`:'Trade deleted','Undo',()=>{ids.forEach(i=>{if(DB.deleted[i]){DB.trades[i]=DB.deleted[i];delete DB.deleted[i];delete DB.tombstones[i]}});save();render();if(SH.stack.length)drawSheet()})}
+  toast(ids.length>1?`${ids.length} trades deleted`:'Trade deleted','Undo',()=>{void restoreDeletedTrades(ids)})}
+async function restoreDeletedTrades(ids){for(const id of ids){if(DB.deleted[id]){DB.trades[id]=DB.deleted[id];delete DB.deleted[id];delete DB.tombstones[id];await restoreTradeImages(id)}}await save();render();if(SH.stack.length)drawSheet();toast('Trades restored')}
 
 /* ---- filters sheet ---- */
 function filterSheet(){const syms=[...new Set(ALL().map(t=>t.symbol))].sort(),reasons=[...new Set(ALL().map(t=>t.reason).filter(Boolean))];
@@ -406,7 +560,7 @@ function purgePreviewText(c){
 }
 async function purgeJournalBefore(cutoff){
   const c=purgeCountsBefore(cutoff);
-  for(const id of c.tradeIds){const old=DB.trades[id]||DB.deleted[id],stamp=Math.max(nextVersion('tombstones',id),(Number(old?.updatedAt)||0)+1,Date.now());DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;delete DB.trades[id];delete DB.deleted[id]}
+  for(const id of c.tradeIds){scheduleTradeImageDeletes(id,Date.now());const old=DB.trades[id]||DB.deleted[id],stamp=Math.max(nextVersion('tombstones',id),(Number(old?.updatedAt)||0)+1,Date.now());DB.tombstones[id]=stamp;DB.sync.versions.tombstones[id]=stamp;delete DB.trades[id];delete DB.deleted[id]}
   for(const id of Object.keys(DB.notes))if(c.tradeIds.includes(id))delete DB.notes[id];
   for(const id of Object.keys(DB.dayNotes))if(id<cutoff)delete DB.dayNotes[id];
   await save();drawSheet();toast('Older journal entries deleted. Cloud removal will sync when online.');
@@ -424,9 +578,15 @@ function settingsSheet(){const th=DB.settings.theme||'auto',nd=Object.keys(DB.de
   <div class="fld"><label>Currency label</label><input data-set="cur" type="text" value="${esc(cur())}" placeholder="$ or USC"></div>
   <div class="fld"><label for="journeyStartDate">Journey start date</label><input id="journeyStartDate" data-set="start" type="date" value="${startDate}" style="width:auto;max-width:58%"></div></div>
   <div class="mut tiny" style="margin:-4px 8px 8px">Cent account? Use “USC”. The timezone decides which calendar day a trade belongs to.</div>
+  <div class="gh">Screenshots</div><div class="card list"><div class="fld"><label for="imageWifiOnly">Sync images on Wi-Fi only</label><input id="imageWifiOnly" data-image-wifi type="checkbox" ${DB.settings.imageSyncWifiOnly?'checked':''}></div>
+  <div class="li"><span>Local image storage</span><span class="sp"></span><span class="v" id="imageStorage">Loading…</span></div>
+  <div class="li"><span>Image cache</span><span class="sp"></span><span class="v" id="imageCache">Loading…</span></div><button class="li" style="width:100%;color:var(--tint)" data-image-clear-cache>Clear cache</button>
+  <div class="li"><span id="imageSyncState">${activeUser?(DB.sync.driveScopeDenied?'Images are not synced':'Connect Google Drive to sync screenshots'):'Local-only · sign in to sync screenshots'}</span></div>
+  <button class="li" style="width:100%;color:var(--tint)" data-drive-connect>${DB.sync.driveScopeGranted?'Connect / resume Drive sync':'Enable Google Drive image sync'}</button>
+  <div class="mut tiny" style="padding:4px 16px 12px">Backups contain image references only. Screenshots are stored in Drive or this app’s private storage.</div></div>
   <div class="gh">Journal</div><div class="card list"><button class="li" style="width:100%" data-opentags><span>Manage reason tags</span><span class="sp"></span><span class="v">${DB.tags.length}</span>${ic('cr',16)}</button></div>
   <div class="gh">Data · ${ALL().length} trades on this device</div><div class="card list">
-  <button class="li" style="width:100%;color:var(--tint)" data-bk="exp">Export backup (.json)</button>
+  <button class="li" style="width:100%;color:var(--tint)" data-bk="exp">Export backup (.json)</button><div class="mut tiny" style="padding:0 16px 12px">Backup includes screenshot references only; images stay in Drive or app storage.</div>
   <button class="li" style="width:100%;color:var(--tint)" data-report>Export report (.html)</button>
   <label class="li" style="color:var(--tint)" for="bkIn">Restore backup</label><input type="file" id="bkIn" accept=".json,application/json">
   ${nd?`<button class="li" style="width:100%;color:var(--tint)" data-restore>Restore ${nd} deleted trade${nd>1?'s':''}</button>`:''}
@@ -434,6 +594,118 @@ function settingsSheet(){const th=DB.settings.theme||'auto',nd=Object.keys(DB.de
   <div id="purgePreview" class="mut tiny" style="padding:4px 16px 10px">${esc(purgePreviewText(purge))}</div>
   <button class="li" style="width:100%;color:var(--dn)" data-purge-before>Permanently delete entries before date</button>
   <button class="li" style="width:100%;color:var(--dn)" data-wipe>Delete everything</button></div>`}
+async function hydrateScreenshotSlots(ticket){
+  for(const img of document.querySelectorAll('[data-shot-thumb]')){
+    const id=img.dataset.ticket,slot=img.dataset.slot;if(ticket!=null&&id!==String(ticket))continue;
+    const image=DB.notes[id]?.images?.[slot];if(!image)continue;
+    const version=image.updatedAt,annotationVersion=image.annotations?.updatedAt;
+    try{
+      const url=await ImageStore.getAnnotatedThumbUrl(id,slot,cleanAnnotations(image.annotations),version);
+      const latest=DB.notes[id]?.images?.[slot];
+      if(!img.isConnected||latest?.updatedAt!==version||latest?.annotations?.updatedAt!==annotationVersion)continue;
+      if(url){img.src=url;img.hidden=false;img.parentElement.querySelector('.shot-placeholder')?.remove()}
+    }catch(error){console.warn('Could not prepare screenshot preview',error)}
+  }
+}
+function chooseBrowserImage(camera){
+  return new Promise(resolve=>{
+    const input=document.createElement('input');input.type='file';input.accept='image/*';if(camera)input.setAttribute('capture','environment');input.style.display='none';document.body.append(input);
+    const finish=file=>{input.remove();resolve(file||null)};input.addEventListener('change',()=>finish(input.files?.[0]||null),{once:true});input.addEventListener('cancel',()=>finish(null),{once:true});input.click();
+  });
+}
+async function chooseScreenshot(ticket,slot){
+  const choice=await askChoice({title:`Add ${slot==='before'?'Before':'After'} screenshot`,choices:[{value:'camera',label:'Take photo'},{value:'gallery',label:'Choose from gallery'},{value:'cancel',label:'Cancel'}]});
+  if(!choice||choice==='cancel')return;
+  try{
+    let blob;
+    if(native){const photo=await Camera.getPhoto({quality:100,allowEditing:false,resultType:CameraResultType.Uri,source:choice==='camera'?CameraSource.Camera:CameraSource.Photos,correctOrientation:true,saveToGallery:false});if(!photo.webPath)return;const response=await fetch(photo.webPath);if(!response.ok)throw new Error('Could not read the selected photo.');blob=await response.blob()}
+    else blob=await chooseBrowserImage(choice==='camera');
+    if(!blob)return;
+    toast('Preparing screenshot…');const compressed=await compressImage(blob),note=ensureTradeNote(ticket),old=note.images?.[slot];
+    let retained=null;
+    if(old&&cleanAnnotations(old.annotations)?.items.length){
+      const keep=await askChoice({title:'Keep annotations?',msg:'The drawings can stay on the replacement screenshot.',choices:[
+        {value:'no',label:'No, clear drawings'},{value:'yes',label:'Keep annotations'},{value:'cancel',label:'Cancel'}
+      ]});
+      if(!keep||keep==='cancel')return;
+      if(keep==='yes')retained=cleanAnnotations(old.annotations);
+    }
+    const updatedAt=Date.now();await ImageStore.put(ticket,slot,compressed.fullBlob,compressed.thumbBlob,{updatedAt});
+    if(old?.driveFileId||old?.driveThumbId)queueImageJob({kind:'delete',key:`replace:${ticket}:${slot}:${old.updatedAt||0}`,ticket:String(ticket),slot,fileIds:[old.driveFileId,old.driveThumbId].filter(Boolean),notBefore:Date.now(),clearLocal:false,clearRef:false,uid:activeUser?.uid});
+    DB.sync.imageQueue=DB.sync.imageQueue.filter(job=>!(String(job.ticket)===String(ticket)&&job.slot===slot&&job.kind==='upload'));
+    note.images??={before:null,after:null};note.images[slot]={driveFileId:null,driveThumbId:null,bytes:compressed.fullBlob.size,w:compressed.width,h:compressed.height,updatedAt,pending:true,mime:compressed.mime,...(retained?{annotations:retained}:{})};
+    queueImageJob({kind:'upload',key:`upload:${ticket}:${slot}`,ticket:String(ticket),slot,updatedAt,uid:activeUser?.uid});
+    await save();drawSheet();toast('Screenshot saved on this device');
+  }catch(error){
+    console.warn('Could not save screenshot',error);drawSheet();toast(error?.message||'Could not save this screenshot');
+  }
+}
+async function removeScreenshot(ticket,slot){
+  const note=DB.notes[ticket],image=note?.images?.[slot];if(!image)return;
+  const wasOpen=imageViewer?.ticket===String(ticket)&&imageViewer.slot===slot;
+  if(wasOpen)closeImageViewer();
+  if(!await ask({title:`Remove ${slot==='before'?'Before':'After'} screenshot?`,msg:'The local copy and its Google Drive copy will be deleted.',ok:'Remove',danger:true})){if(wasOpen)openImageViewer(ticket,slot);return}
+  DB.sync.imageQueue=DB.sync.imageQueue.filter(job=>!(String(job.ticket)===String(ticket)&&job.slot===slot&&job.kind!=='delete'));
+  if(image.driveFileId||image.driveThumbId)queueImageJob({kind:'delete',key:`remove:${ticket}:${slot}:${image.updatedAt||0}`,ticket:String(ticket),slot,fileIds:[image.driveFileId,image.driveThumbId].filter(Boolean),notBefore:Date.now(),clearLocal:false,clearRef:false,uid:activeUser?.uid});
+  await ImageStore.remove(ticket,slot);note.images[slot]=null;
+  if(imageViewer?.ticket===ticket&&imageViewer.slot===slot)closeImageViewer();else if(imageViewer?.ticket===ticket)drawImageViewer();
+  await save();drawSheet();toast('Screenshot removed');
+}
+function openImageViewer(ticket,slot){
+  closeImageViewer();ticket=String(ticket);
+  imageViewer=createAnnotationViewer({
+    ticket,slot,
+    getImage:s=>DB.notes[ticket]?.images?.[s],
+    async getUrl(s){
+      const image=DB.notes[ticket]?.images?.[s];
+      const url=await ImageStore.getFullUrl(ticket,s,image?.updatedAt);if(url)return url;
+      if(image?.driveFileId){
+        queueImageJob({kind:'downloadFull',key:'full:'+ticket+':'+s+':'+image.driveFileId,ticket,slot:s,fileId:image.driveFileId,mime:image.mime||'image/webp',uid:activeUser?.uid});
+        await Store.save(DB);if(driveAccessToken)void flushImageQueue();
+      }
+      return null;
+    },
+    onChange(s,items){
+      const image=DB.notes[ticket]?.images?.[s];if(!image)return;
+      const updatedAt=Math.max(Date.now(),(Number(image.annotations?.updatedAt)||0)+1);
+      image.annotations={v:1,updatedAt,items};const persisted=save();
+      void hydrateScreenshotSlots(ticket);
+      return persisted;
+    },
+    onClose(){imageViewer=null;render();if(SH.stack.length)drawSheet()},
+    onReplace(s){void chooseScreenshot(ticket,s)},
+    onRemove(s){void removeScreenshot(ticket,s)},
+    onShare(s,items){void shareScreenshot(ticket,s,items)}
+  });
+}
+function closeImageViewer(){imageViewer?.close()}
+function drawImageViewer(){void imageViewer?.refreshImage()}
+async function shareScreenshot(ticket,slot,items){
+  try{
+    const original=await ImageStore.getFullBlob(ticket,slot,DB.notes[ticket]?.images?.[slot]?.updatedAt);if(!original){toast('Open the full screenshot before sharing');return}
+    const blob=await flattenImage(original,items),extension=blob.type==='image/png'?'png':'webp';
+    const filename='pnl-'+slot+'-'+Date.now()+'.'+extension;
+    if(!native){
+      const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return;
+    }
+    const bytes=new Uint8Array(await blob.arrayBuffer());let binary='';
+    for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));
+    const file=await Filesystem.writeFile({path:filename,data:btoa(binary),directory:Directory.Cache});
+    await Share.share({title:'Trade screenshot',url:file.uri,dialogTitle:'Share image'});
+  }catch(error){if(error?.message!=='Share canceled'){console.warn('Could not share screenshot',error);toast('Could not share this screenshot')}}
+}
+function updateImageSettingsView(){
+  if(!$('#imageStorage'))return;
+  void (async()=>{try{
+    const stats=await ImageStore.stats(),mb=bytes=>(Number(bytes||0)/(1024*1024)).toFixed(2);
+    if($('#imageStorage'))$('#imageStorage').textContent=`${stats.images} images · ${mb(stats.bytes)} MB locally`;
+    if($('#imageCache'))$('#imageCache').textContent=`${mb(stats.cacheBytes)} MB / ${Number(DB.settings.imageCacheLimitMB)||500} MB`;
+    const pending=new Set(DB.sync.imageQueue.filter(job=>job.kind==='upload').map(job=>`${job.ticket}:${job.slot}`)).size;
+    const state=$('#imageSyncState');
+    if(state)state.textContent=!activeUser?'Local-only · sign in to sync screenshots':DB.sync.driveScopeDenied?'Images are not synced':pending?`${pending} image${pending===1?'':'s'} waiting to upload`:!DB.sync.driveScopeGranted?'Connect Google Drive to sync screenshots':driveAccessToken?'Drive image sync ready':'Drive connected · resume sync to upload';
+    const button=$('[data-drive-connect]');if(button)button.textContent=DB.sync.driveScopeGranted?'Connect / resume Drive sync':'Enable Google Drive image sync';
+  }catch(error){console.warn('Could not read screenshot storage totals',error)}})();
+}
 function tagsSheet(){return head('Reason tags')+`<div class="card list">${DB.tags.map(g=>`<div class="li"><span>${esc(g)}</span><span class="sp"></span><button class="lnk" data-rn="${esc(g)}">${ic('pen',18)}</button><button class="lnk" style="color:var(--dn);margin-left:14px" data-dt="${esc(g)}">${ic('trash',18)}</button></div>`).join('')}</div>
   <button class="btn" data-addtag>${ic('plus',18)}New tag</button>`}
 
@@ -540,7 +812,7 @@ function render(){
   document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.tab===VIEW.tab));
   const n=activeFilters().length,fb=$('#fb');fb.style.display=n?'grid':'none';fb.textContent=n;
   const v=$('#view');if(!ALL().length&&!Object.keys(DB.deleted).length){v.innerHTML=emptyHTML();return}
-  v.innerHTML=(VIEW.tab==='ins'?'':fbar())+(VIEW.tab==='cal'?calHTML():VIEW.tab==='trades'?tradesHTML():insHTML())}
+  v.innerHTML=(VIEW.tab==='ins'?'':fbar())+(VIEW.tab==='cal'?calHTML():VIEW.tab==='trades'?tradesHTML():insHTML());void hydrateScreenshotSlots()}
 let sentTheme=null;
 function syncSystemBars(){if(!native)return;const th=DB.settings.theme||'auto',dark=th==='dark'||(th==='auto'&&matchMedia('(prefers-color-scheme: dark)').matches),color=dark?'#000000':'#f2f2f7';
   document.documentElement.style.setProperty('--bg',color);SystemBars.setStyle({style:dark?SystemBarsStyle.Dark:SystemBarsStyle.Light}).catch(()=>{});sentTheme=th}
@@ -556,6 +828,15 @@ document.addEventListener('click',async e=>{const t=e.target,C=s=>t.closest(s);l
   if(C('[data-syncnow]'))return syncNow();
   if(C('[data-signout]'))return signOutAccount();
   if(C('[data-deletecloud]'))return deleteCloudData();
+  if(C('[data-viewer-close]')){closeImageViewer();return}
+  if(C('[data-viewer-switch]')){switchViewerSlot(1);return}
+  if(C('[data-viewer-replace]')){const {ticket,slot}=imageViewer||{};closeImageViewer();if(ticket)void chooseScreenshot(ticket,slot);return}
+  if(C('[data-viewer-remove]')){const {ticket,slot}=imageViewer||{};if(ticket)void removeScreenshot(ticket,slot);return}
+  if((x=C('[data-image-retry]'))){const job=imageJobsFor(x.dataset.imageRetry).find(item=>item.slot===x.dataset.slot&&item.kind==='upload');if(job){job.attempts=0;job.nextAt=0;job.state='queued';delete job.error;await Store.save(DB);void flushImageQueue();drawSheet()}return}
+  if((x=C('[data-image-add]'))){void chooseScreenshot(x.dataset.imageAdd,x.dataset.slot);return}
+  if((x=C('[data-image-open]'))){openImageViewer(x.dataset.imageOpen,x.dataset.slot);return}
+  if(C('[data-drive-connect]'))return authorizeImageDrive();
+  if(C('[data-image-clear-cache]')){const count=await ImageStore.evictCache(0);await updateImageSettingsView();toast(count?`${count} cached full image${count===1?'':'s'} cleared`:'No downloaded full images to clear');return}
   if(C('[data-close]')||t===$('#ov'))return closeAll();
   if(C('[data-back]'))return popSheet();
   if((x=C('#tabs button'))){tap();VIEW.tab=x.dataset.tab;if(VIEW.tab==='cal')VIEW.range='month';VIEW.selMode=false;VIEW.sel.clear();$('#view').classList.remove('view-in');render();void $('#view').offsetWidth;$('#view').classList.add('view-in');return scrollTo(0,0)}
@@ -590,9 +871,9 @@ document.addEventListener('click',async e=>{const t=e.target,C=s=>t.closest(s);l
   if((x=C('[data-rn]'))){const o=x.dataset.rn,n=await ask({title:'Rename tag',input:true,value:o,ok:'Rename'});if(n&&n!==o&&!DB.tags.includes(n)){DB.tags[DB.tags.indexOf(o)]=n;Object.values(DB.notes).forEach(z=>{if(z.tags){const i=z.tags.indexOf(o);if(i>=0)z.tags[i]=n}});if(F.tag===o)F.tag=n;save();drawSheet()}return}
   if((x=C('[data-dt]'))){const o=x.dataset.dt;if(await ask({title:`Delete “${o}”?`,msg:'It will be removed from all trades that use it.',ok:'Delete',danger:true})){DB.tags=DB.tags.filter(g=>g!==o);Object.values(DB.notes).forEach(z=>{if(z.tags)z.tags=z.tags.filter(g=>g!==o)});if(F.tag===o)F.tag=null;save();drawSheet()}return}
   if(C('[data-bk="exp"]')){await shareFile('pnl-journal-backup.json',JSON.stringify(dataSnapshot(DB),null,2),'application/json');return}
-  if(C('[data-restore]')){Object.values(DB.deleted).forEach(t=>{DB.trades[t.ticket]=t;delete DB.tombstones[t.ticket]});DB.deleted={};save();toast('Deleted trades restored');return drawSheet()}
+  if(C('[data-restore]'))return restoreDeletedTrades(Object.keys(DB.deleted));
   if(C('[data-purge-before]')){const cutoff=$('#purgeBefore')?.value||'',c=purgeCountsBefore(cutoff),total=c.activeTrades+c.deletedTrades+c.notes+c.dayNotes;if(!total){toast('No entries found before that date');return}const label=new Date(`${cutoff}T00:00:00Z`).toLocaleDateString(undefined,{year:'numeric',month:'long',day:'numeric',timeZone:'UTC'});if(await ask({title:'Permanently delete older entries?',msg:`${purgePreviewText(c)} This removes them from this phone and your Google cloud journal. Other signed-in devices remove them when they sync. Entries dated ${label} and later stay. This cannot be undone; export a backup first if needed.`,ok:'Delete permanently',danger:true}))await purgeJournalBefore(cutoff);return}
-  if(C('[data-wipe]')){if(await ask({title:'Delete everything?',msg:'This clears the local journal and syncs the deletion to this Google account. Other signed-in devices will remove these trades too.',ok:'Erase',danger:true})){DB.trades={};DB.notes={};DB.dayNotes={};DB.deleted={};save();closeAll()}return}
+  if(C('[data-wipe]')){if(await ask({title:'Delete everything?',msg:'This clears the local journal and syncs the deletion to this Google account. Screenshots will be queued for deletion from Google Drive too.',ok:'Erase',danger:true})){for(const ticket of new Set([...Object.keys(DB.trades),...Object.keys(DB.deleted)]))scheduleTradeImageDeletes(ticket,Date.now()+600000);DB.trades={};DB.notes={};DB.dayNotes={};DB.deleted={};save();closeAll()}return}
 });
 document.addEventListener('input',e=>{const a=e.target;
   if(a.matches('[data-note]')){(DB.notes[a.dataset.note]??={tags:[],text:''}).text=a.value;save()}
@@ -601,7 +882,8 @@ document.addEventListener('input',e=>{const a=e.target;
   else if(a.matches('[data-set="off"]')){DB.settings.offsetMin=Math.round((parseFloat(a.value)||0)*60);save()}
   else if(a.matches('[data-set="cur"]')){DB.settings.currency=a.value||'$';save()}
   else if(a.id==='q'){F.q=a.value;$('#tlist').innerHTML=tradeListHTML()}});
-document.addEventListener('change',async e=>{if(e.target.id==='purgeBefore'){const preview=$('#purgePreview');if(preview)preview.textContent=purgePreviewText(purgeCountsBefore(e.target.value))}else if(e.target.id==='journeyStartDate'){const start=validDateKey(e.target.value)?e.target.value:'';if(DB.settings.startDate!==start){DB.settings.startDate=start;const effective=journeyStartDate();if(effective){VIEW.tab='cal';VIEW.range='month';VIEW.y=Number(effective.slice(0,4));VIEW.m=Number(effective.slice(5,7))-1}save();render();if(SH.stack.length)drawSheet()}}else if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored')}catch(x){toast('Invalid backup file')}e.target.value=''}});
+document.addEventListener('change',async e=>{if(e.target.id==='purgeBefore'){const preview=$('#purgePreview');if(preview)preview.textContent=purgePreviewText(purgeCountsBefore(e.target.value))}else if(e.target.id==='journeyStartDate'){const start=validDateKey(e.target.value)?e.target.value:'';if(DB.settings.startDate!==start){DB.settings.startDate=start;const effective=journeyStartDate();if(effective){VIEW.tab='cal';VIEW.range='month';VIEW.y=Number(effective.slice(0,4));VIEW.m=Number(effective.slice(5,7))-1}save();render();if(SH.stack.length)drawSheet()}}else if(e.target.matches('[data-image-wifi]')){DB.settings.imageSyncWifiOnly=e.target.checked;save();void flushImageQueue()}else if(e.target.id==='bkIn'){const f=e.target.files[0];if(!f)return;try{const d=JSON.parse(await f.text());if(!d.trades||typeof d.trades!=='object')throw 0;const keepSync=DB.sync,incoming=Store.normalize(d);DB={...incoming,sync:keepSync};save();closeAll();toast('Backup restored');void queueAllRemoteImageThumbs()}catch(x){toast('Invalid backup file')}e.target.value=''}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&imageViewer){closeImageViewer();return}if((e.key==='Enter'||e.key===' ')&&e.target.matches('[data-image-add],[data-image-open]')){e.preventDefault();e.target.click()}});
 let sx=0,sy=0;const V=$('#view');V.addEventListener('touchstart',e=>{sx=e.touches[0].clientX;sy=e.touches[0].clientY},{passive:true});
 V.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;if(Math.abs(dx)>70&&Math.abs(dy)<45)navMonth(dx<0?1:-1)},{passive:true});
 
@@ -609,10 +891,10 @@ V.addEventListener('touchend',e=>{const dx=e.changedTouches[0].clientX-sx,dy=e.c
 $('#icF').innerHTML=ic('filter',20);$('#icI').innerHTML=ic('imp',20);$('#icS').innerHTML=ic('sliders',20);
 $('#tabs').innerHTML=[['cal','Calendar','cal'],['trades','Trades','list'],['ins','Insights','chart']].map(([k,l,i])=>`<button data-tab="${k}">${ic(i,26)}${l}</button>`).join('');
 async function boot(){
-  DB=await Store.load();lastDataSnapshot=dataSnapshot(DB);applyTheme();render();updateSyncStatus();
+  DB=await Store.load();lastDataSnapshot=dataSnapshot(DB);applyTheme();render();updateSyncStatus();void startImageNetworkMonitor();void queueAllRemoteImageThumbs();
   if(DB.sync.mode==='welcome')showWelcome();else showMain();
   void initializeCloud();
-  if(native){App.addListener('backButton',()=>{if($('#al').classList.contains('show')){$('#al').querySelector('[data-a="0"]')?.click();return}if(SH.stack.length){popSheet();return}App.exitApp()});
+  if(native){App.addListener('backButton',()=>{if(imageViewer){closeImageViewer();return}if($('#al').classList.contains('show')){$('#al').querySelector('[data-a="0"]')?.click();return}if(SH.stack.length){popSheet();return}App.exitApp()});
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(DB.settings.theme==='auto'){sentTheme=null;syncSystemBars()}})}
 }
 boot();

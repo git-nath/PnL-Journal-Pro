@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-th="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PnL annotation checks</title>
+<link rel="stylesheet" href="../www/annotations.css">
+<style>
+:root{--bg:#0a0f0e;--grp:#101816;--grp2:#16211e;--sep:#1e2b28;--tx:#fff;--tx2:#8c9b97;--tint:#b4ee2e;--fill:#25332e}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px system-ui,sans-serif}
+main{max-width:850px;margin:auto;padding:24px}button,select,input{font:inherit;color:inherit}
+button{border:0;cursor:pointer;background:var(--grp2);padding:8px;border-radius:10px}
+.image-viewer{position:fixed;inset:0;z-index:100;background:var(--bg);display:flex;flex-direction:column;padding:8px 12px}
+.ib,.chip,.btn{border-radius:12px;background:var(--grp2);padding:8px;color:var(--tx)}
+.btn.fill,.chip.on{background:var(--tint);color:#101816}
+</style>
+<main>
+  <h1>Annotation checks</h1>
+  <p>Local synthetic chart. No journal or cloud account is used.</p>
+  <button id="run">Run interaction checks</button>
+  <button id="example">Open example viewer</button>
+  <pre id="result" aria-live="polite">Ready</pre>
+</main>
+<script src="annotations.browser.bundle.js"></script>
+</html>

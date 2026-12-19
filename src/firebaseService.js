@@ -34,6 +34,8 @@ export function hasFirebaseConfig() {
   return isFirebaseConfigured();
 }
 
+const DRIVE_APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+
 export function initializeFirebase() {
   if (!hasFirebaseConfig()) return null;
   if (firebaseApp) return { app: firebaseApp, auth: firebaseAuth, db: firestore };
@@ -79,6 +81,40 @@ export async function signInWithGoogle() {
   provider.setCustomParameters({ prompt: 'select_account' });
   const result = await signInWithPopup(services.auth, provider);
   return result.user;
+}
+
+export async function requestDriveAuthorization(expectedUid) {
+  const services = initializeFirebase();
+  if (!services) throw new Error('Firebase setup is incomplete.');
+
+  if (Capacitor.isNativePlatform()) {
+    const nativeResult = await FirebaseAuthentication.signInWithGoogle({ scopes: [DRIVE_APPDATA_SCOPE] });
+    const idToken = nativeResult.credential?.idToken;
+    const accessToken = nativeResult.credential?.accessToken;
+    if (!idToken || !accessToken) throw new Error('Google Drive access was not granted. Images remain on this device.');
+    if (expectedUid && nativeResult.user?.uid && nativeResult.user.uid !== expectedUid) {
+      try { await FirebaseAuthentication.signOut(); } catch (_) {}
+      throw new Error('Choose the same Google account used for this journal.');
+    }
+    const result = await signInWithCredential(services.auth, GoogleAuthProvider.credential(idToken, accessToken));
+    if (expectedUid && result.user.uid !== expectedUid) {
+      await signOut(services.auth);
+      throw new Error('Choose the same Google account used for this journal.');
+    }
+    return { user: result.user, accessToken };
+  }
+
+  const provider = new GoogleAuthProvider();
+  provider.addScope(DRIVE_APPDATA_SCOPE);
+  provider.setCustomParameters({ prompt: 'consent select_account' });
+  const result = await signInWithPopup(services.auth, provider);
+  const accessToken = GoogleAuthProvider.credentialFromResult(result)?.accessToken;
+  if (expectedUid && result.user.uid !== expectedUid) {
+    await signOut(services.auth);
+    throw new Error('Choose the same Google account used for this journal.');
+  }
+  if (!accessToken) throw new Error('Google Drive access was not granted. Images remain on this device.');
+  return { user: result.user, accessToken };
 }
 
 export async function signOutEverywhere() {

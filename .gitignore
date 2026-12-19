@@ -6,4 +6,7 @@ android/app/build/
 android/local.properties
 android/app/google-services.json
 www/app.bundle.js
+tests/images.browser.bundle.js
+tests/annotations.browser.bundle.js
+PnL-Pro-*.apk
 /www-index.tmp

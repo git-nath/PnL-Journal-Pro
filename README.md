@@ -1,5 +1,7 @@
 # PnL Pro
 
+Version 1.0.4 adds screenshot zoom, non-destructive annotations, local annotated previews, and image export. The included APK is a debug-signed preview. See the [annotation test report](./tests/annotations-report.md) for results and remaining device checks.
+
 Offline-first Android and browser trading journal built with Capacitor. The interface and Firebase SDK are bundled locally; online sync is optional and local journal data remains available offline.
 
 The Pro app installs separately from Classic with the package ID `com.gitnath.pnljournalpro` and launcher name **PnL Pro**.

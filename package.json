@@ -1,10 +1,14 @@
 {
   "name": "pnl-journal",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "private": true,
   "description": "Offline PnL Journal Android app",
   "scripts": {
     "build": "esbuild src/app.js --bundle --platform=browser --format=iife --target=es2020 --outfile=www/app.bundle.js",
+    "preview": "node tests/preview-server.mjs",
+    "test:images:build": "esbuild tests/images.browser.js --bundle --platform=browser --format=iife --target=es2020 --outfile=tests/images.browser.bundle.js",
+    "test:annotations": "node --test tests/annotations.test.mjs",
+    "test:annotations:build": "esbuild tests/annotations.browser.js --bundle --platform=browser --format=iife --target=es2020 --outfile=tests/annotations.browser.bundle.js",
     "android:sync": "npm run build && cap sync android",
     "android:debug": "npm run android:sync && cd android && gradlew.bat assembleDebug"
   },
@@ -12,10 +16,12 @@
     "@capacitor-firebase/authentication": "^9.0.0",
     "@capacitor/android": "^9.2.0",
     "@capacitor/app": "^9.0.2",
+    "@capacitor/camera": "9.0.0",
     "@capacitor/cli": "^9.2.0",
     "@capacitor/core": "^9.2.0",
     "@capacitor/filesystem": "^9.0.0",
     "@capacitor/haptics": "^9.0.0",
+    "@capacitor/network": "9.0.0",
     "@capacitor/share": "^9.0.2",
     "firebase": "^13.5.1"
   },

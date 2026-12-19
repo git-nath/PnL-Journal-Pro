@@ -1,0 +1,45 @@
+.annotation-viewer {
+  background: var(--bg); color: var(--tx); padding-left: max(10px, env(safe-area-inset-left));
+  padding-right: max(10px, env(safe-area-inset-right)); overflow: hidden; overscroll-behavior: none;
+}
+.annotation-viewer [hidden], .row-shot img[hidden] { display: none !important; }
+.av-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none; }
+.av-head .ib { width: 44px; height: 44px; }
+.av-slots, .av-tools, .av-colors, .av-actions, .av-options { display: flex; align-items: center; gap: 6px; }
+.av-slots .chip { min-height: 44px; }
+.av-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; }
+.av-message { position: absolute; inset: 0; display: grid; place-items: center; color: var(--tx2); text-align: center; pointer-events: none; }
+.av-layer { position: absolute; left: 50%; top: 50%; transform-origin: center; isolation: isolate; }
+.av-image, .av-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.av-image { object-fit: fill; pointer-events: none; -webkit-user-drag: none; }
+.av-svg { overflow: hidden; pointer-events: none; }
+.av-fit { position: absolute; right: 8px; top: 8px; width: auto; margin: 0; min-height: 44px; padding: 6px 12px; }
+.av-foot { flex: none; max-height: 43vh; overflow-y: auto; overscroll-behavior: contain; }
+.av-foot > .btn { width: auto; display: inline-flex; margin: 5px 3px; min-height: 44px; padding: 8px 14px; }
+.av-tools, .av-colors { overflow-x: auto; scrollbar-width: thin; }
+.av-tools { padding: 4px 0; }
+.av-tool { flex: none; min-width: 49px; min-height: 50px; display: grid; place-items: center; gap: 2px; padding: 5px 7px; border-radius: 12px; color: var(--tx2); font-size: 11px; }
+.av-tool.on, .av-tool[aria-pressed="true"] { color: var(--tint); background: var(--fill); }
+.av-options, .av-actions { flex-wrap: wrap; justify-content: center; padding: 3px 0; }
+.av-swatch { width: 44px; height: 44px; display: grid; place-items: center; flex: none; border-radius: 50%; }
+.av-swatch::after { content: ""; width: 24px; height: 24px; border-radius: 50%; background: var(--swatch); border: 1px solid var(--sep); }
+.av-swatch.on { outline: 2px solid var(--tint); outline-offset: -4px; }
+.av-width { color: var(--tx2); display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.av-width select { border: 1px solid var(--sep); border-radius: 12px; background: var(--grp); min-height: 44px; padding: 0 7px; }
+.av-actions .btn { width: auto; min-height: 44px; padding: 7px 13px; margin: 0; }
+.av-actions .btn:disabled { opacity: .4; cursor: default; }
+.av-saved { font-size: 11px; color: var(--tx2); padding: 0 3px; }
+.av-selection, .av-popover { position: absolute; background: var(--grp); border: 1px solid var(--sep); border-radius: 16px; box-shadow: 0 5px 24px #0004; z-index: 2; }
+.av-selection { bottom: 8px; left: 50%; transform: translateX(-50%); display: flex; max-width: 98%; overflow-x: auto; white-space: nowrap; }
+.av-selection button, .av-popover button { min-height: 44px; padding: 6px 12px; color: var(--tx); }
+.av-popover { right: 10px; top: calc(env(safe-area-inset-top) + 58px); display: grid; text-align: left; }
+.av-dialog { position: absolute; inset: 0; display: grid; place-items: center; background: #0008; z-index: 4; padding: 20px; }
+.av-dialog-box { width: min(320px, 100%); border-radius: 18px; background: var(--grp); color: var(--tx); padding: 18px; }
+.av-dialog-box label, .av-dialog-box input { display: block; width: 100%; }
+.av-dialog-box input { margin-top: 8px; background: var(--grp2); border: 1px solid var(--sep); padding: 10px; border-radius: 10px; }
+.av-dialog-box > div { display: flex; gap: 8px; }
+.av-dialog-box .btn { min-height: 44px; margin-bottom: 0; }
+.av-notice { position: absolute; bottom: 48%; left: 50%; transform: translateX(-50%); background: var(--grp); border: 1px solid var(--sep); border-radius: 14px; padding: 10px 16px; z-index: 5; }
+.row-shot { position: relative; width: 32px; height: 26px; overflow: hidden; border-radius: 6px; padding: 0; background: var(--fill); }
+.row-shot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.row-shot .camera-mark { position: relative; filter: drop-shadow(0 1px 2px #000); }
